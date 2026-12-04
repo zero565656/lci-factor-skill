@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+/runs/
+/lci-factor-skill/assets/background.sqlite*
+/lci-factor-skill/assets/product_vectors.npz
+/lci-factor-skill/assets/product_vectors.npz.partial/
+/01-Skill边界与技术方案.md
+/02-分阶段开发与验收计划.md
+/清单抽取与排放因子推荐Skill-PRD.md
