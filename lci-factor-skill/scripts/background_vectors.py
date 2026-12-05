@@ -26,11 +26,14 @@ from zlib import error as DecompressionError
 
 BASE_URL = 'https://api.jina.ai/v1'
 ENDPOINT = BASE_URL + '/embeddings'
-MODEL = 'jina-embeddings-v5-text-small'
-DIMENSIONS = 512
 V4_MODEL = 'jina-embeddings-v4'
-SUPPORTED_DIMENSIONS = {MODEL: (32, 64, 128, 256, 512, 1024), V4_MODEL: (128, 256, 512, 1024, 2048)}
+V5_MODEL = 'jina-embeddings-v5-text-small'
+MODEL = V4_MODEL
+DIMENSIONS = 2048
+SUPPORTED_DIMENSIONS = {V4_MODEL: (128, 256, 512, 1024, 2048), V5_MODEL: (32, 64, 128, 256, 512, 1024)}
 ENV_FILE = Path(__file__).resolve().parents[2] / '.env'
+SKILL_ENV_FILE = Path(__file__).resolve().parents[1] / '.env'
+ASSETS = Path(__file__).resolve().parents[1] / 'assets'
 SETTINGS = {'JINA_API_KEY', 'JINA_BASE_URL', 'JINA_EMBEDDING_MODEL', 'JINA_EMBEDDING_DIMENSIONS'}
 DOCUMENT_TASK = 'retrieval.passage'
 QUERY_TASK = 'retrieval.query'
@@ -62,26 +65,43 @@ class EmbeddingOptions:
             raise VectorUnavailable('invalid_dimensions')
 
 
-def load_settings(dotenv_path: Path = ENV_FILE) -> tuple[str | None, EmbeddingOptions]:
-    """Read the Skill's local configuration, allowing per-setting environment overrides."""
+def _default_env_files() -> list[Path]:
+    """Candidate .env paths ordered from lowest to highest precedence."""
+    candidates = [ENV_FILE, SKILL_ENV_FILE, Path.cwd() / '.env']
+    unique, seen = [], set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def load_settings(dotenv_path: Path | None = None) -> tuple[str | None, EmbeddingOptions]:
+    """Read local configuration across standard .env locations, with environment overrides."""
     values = {}
-    try:
-        lines = dotenv_path.read_text(encoding='utf-8-sig').splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeError):
-        raise VectorUnavailable('config_unavailable') from None
-    for line in lines:
-        key, sep, value = line.partition('=')
-        key = key.strip()
-        if sep and key in SETTINGS:
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            values[key] = value
+    paths = [dotenv_path] if dotenv_path is not None else _default_env_files()
+    for candidate in paths:
+        try:
+            lines = Path(candidate).read_text(encoding='utf-8-sig').splitlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            raise VectorUnavailable('config_unavailable') from None
+        for line in lines:
+            key, sep, value = line.partition('=')
+            key = key.strip()
+            if sep and key in SETTINGS:
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                values[key] = value
     values.update({key: os.environ[key].strip() for key in SETTINGS if key in os.environ})
     model = values.get('JINA_EMBEDDING_MODEL') or MODEL
-    default_dims = 2048 if model == V4_MODEL else DIMENSIONS
+    default_dims = 512 if model == V5_MODEL else DIMENSIONS
     try:
         dimensions = int(values.get('JINA_EMBEDDING_DIMENSIONS') or default_dims)
     except ValueError:
@@ -362,10 +382,20 @@ def build_index(database: Path, output: Path, *, api_key: str | None, allow_prod
     return len(ids)
 
 
+def verify_local_index(database: Path, vector_path: Path, options: EmbeddingOptions | None = None) -> int:
+    """Verify the bundled NPZ index matches the SQLite catalog fingerprint, model, and dimensions."""
+    np = _numpy()
+    fingerprint, ids, _ = _products(database)
+    _load_index(np, Path(vector_path), fingerprint, set(ids), options or EmbeddingOptions())
+    return len(ids)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='可选 Jina 产品向量索引')
     commands = parser.add_subparsers(dest='command', required=True)
-    commands.add_parser('check', help='用一个通用查询检查本机 Jina 配置')
+    check = commands.add_parser('check', help='检查本机 Jina 配置以及与本地向量索引的维度/指纹一致性')
+    check.add_argument('--db', type=Path, default=ASSETS / 'background.sqlite')
+    check.add_argument('--vectors', type=Path)
     build = commands.add_parser('build', help='为本地库创建匹配版本的产品向量')
     build.add_argument('--db', required=True, type=Path)
     build.add_argument('--out', required=True, type=Path)
@@ -377,6 +407,10 @@ def main(argv=None):
         api_key, options = load_settings()
         result = {'status': 'ok', 'model': options.model, 'dimensions': options.dimensions}
         if args.command == 'check':
+            vector_path = args.vectors or args.db.with_name('product_vectors.npz')
+            if args.db.exists() or vector_path.exists() or args.vectors is not None:
+                result['products'] = verify_local_index(args.db, vector_path, options)
+                result['index_verified'] = True
             embed(['steel'], api_key, QUERY_TASK, options=options)
         else:
             result['products'] = build_index(args.db, args.out, api_key=api_key,

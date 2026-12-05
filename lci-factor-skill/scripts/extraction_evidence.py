@@ -48,13 +48,80 @@ def option(row, key):
     return value.strip() if isinstance(value, str) else ''
 
 
+def _is_cjk(ch):
+    return '\u3400' <= ch <= '\u9fff'
+
+
+NON_CJK_WORD = r'[^\W_\u3400-\u9fff]'
+
+
 def appears(value, text):
     target = norm(value)
     if not target:
         return False
-    return bool(re.search(r'(?<!\w)' + re.escape(target) + r'(?!\w)', norm(text))) or (
-        any('\u3400' <= ch <= '\u9fff' for ch in target) and target in norm(text)
-    )
+    haystack = norm(text)
+    if _is_cjk(target[0]):
+        left = ''
+    elif target[0].isdigit() or target[0] == '.':
+        left = rf'(?<!{NON_CJK_WORD})(?<![.+<>≤≥≦≧\-])(?<![<>≤≥≦≧]\s)'
+    elif target[0] in '+-':
+        left = rf'(?<!{NON_CJK_WORD})(?<![.+<>≤≥≦≧\-])'
+    else:
+        left = rf'(?<!{NON_CJK_WORD})'
+
+    if _is_cjk(target[-1]):
+        right = ''
+    elif target[-1].isdigit():
+        right = rf'(?!{NON_CJK_WORD}|\.\d|,\d{{3}}|-\d)'
+    else:
+        right = rf'(?!{NON_CJK_WORD})'
+    return bool(re.search(left + re.escape(target) + right, haystack))
+
+
+def _aligned_header_cells(rows, row_entry, row_cell_count):
+    """Yield (all_cells, target_cell) for aligned header lines matching the data row's column count."""
+    column = row_entry['column_index']
+    if not column:
+        return
+    for entry in rows:
+        if entry['role'] != 'header' or entry['source_file_id'] != row_entry['source_file_id']:
+            continue
+        for line in entry['quote'].splitlines():
+            header_cells = cells(line)
+            if len(header_cells) == row_cell_count:
+                yield header_cells, header_cells[column - 1]
+
+
+def _cell_has_number(cell_text):
+    return bool(re.search(rf'(?<![\w.,]){NUMBER}(?![\w.,])', norm(cell_text)))
+
+
+UNIT_HINT_TOKENS = frozenset({
+    'kg', 'g', 'mg', 'ug', 'µg', 't', 'kt', 'mt', 'ton', 'tons', 'tonne', 'tonnes', 'lb', 'lbs',
+    'kwh', 'mwh', 'gwh', 'wh', 'j', 'kj', 'mj', 'gj', 'btu',
+    'm', 'cm', 'mm', 'km', 'm2', 'm3', 'cm3', 'nm3', 'sm3', 'l', 'ml', 'hl', 'ha',
+    'tkm', 'pkm', 'h', 'hr', 'hrs', 'hour', 'hours', 's', 'min', 'd', 'day', 'y', 'yr', 'year',
+    'unit', 'units', 'piece', 'pieces', 'p', '%', 'wt%', 'vol%', 'mol', 'kmol', 'ppm',
+    '千克', '公斤', '克', '吨', '千瓦时', '度', '兆焦', '立方米', '升', '千米', '公里', '小时',
+})
+
+
+def _looks_like_unit(text):
+    token = norm(text)
+    if not token or re.fullmatch(NUMBER, token):
+        return False
+    if '/' in token or '·' in token or '*' in token or 'co2' in token:
+        return True
+    parts = token.split()
+    return bool(parts) and parts[0] in UNIT_HINT_TOKENS
+
+
+def _header_unit_hint(cell_text, other_headers=(), claimed_unit=''):
+    """Return explicit unit qualifiers in a header cell, e.g. 'Output (t)' -> ['t']."""
+    matches = re.findall(r'\(([^()]+)\)|\[([^\[\]]+)\]', cell_text)
+    hints = [norm(a or b) for a, b in matches if (a or b).strip()]
+    claimed_in_other = bool(claimed_unit) and any(appears(claimed_unit, other) for other in other_headers)
+    return [hint for hint in hints if _looks_like_unit(hint) or (claimed_in_other and not re.fullmatch(NUMBER, hint))]
 
 
 def cells(line):
@@ -147,9 +214,15 @@ def get_flow(candidate, rows, document):
     column = row['column_index']
     if not isinstance(raw, str):
         raise ReviewError('quantity_not_at_source')
+    row_cells = cells(row['quote'])
+    inline_unit_verified = False
     if column is not None:
-        value_cell = norm(cells(row['quote'])[column - 1])
-        if value_cell != norm(raw) and not (raw.strip() and unit and value_cell == norm(f'{raw} {unit}')):
+        value_cell = norm(row_cells[column - 1])
+        if value_cell == norm(raw):
+            pass
+        elif raw.strip() and unit and value_cell in (norm(f'{raw} {unit}'), norm(f'{raw}{unit}')):
+            inline_unit_verified = True
+        else:
             raise ReviewError('quantity_not_at_source')
     else:
         raw_value = norm(raw)
@@ -158,23 +231,96 @@ def get_flow(candidate, rows, document):
         if (not count or re.search(r'[<>≤≥]\s+', stripped)
                 or re.search(r'(?<![\w.,])' + NUMBER + r'(?![\w.,])', stripped)):
             raise ReviewError('quantity_not_at_source')
-    context = '\n'.join(item['quote'] for item in rows)
-    if not unit or not any(appears(unit, item['quote']) for item in rows
-                           if item['role'] in ('row', 'header', 'footnote')):
+        # If the cell containing raw_amount also carries an explicit unit (e.g. "2 t"),
+        # require the declared unit to match that inline unit instead of borrowing from elsewhere.
+        for cell_text in row_cells:
+            norm_cell = norm(cell_text)
+            cell_stripped, cell_count = re.subn(
+                r'(?<![\w.,+<>≤≥\-])' + re.escape(raw_value) + r'(?![\w.,])', '', norm_cell, count=1,
+            ) if raw_value else ('', 0)
+            if not cell_count:
+                continue
+            remainder = cell_stripped
+            if len(row_cells) == 1 and name:
+                remainder = re.sub(r'(?<!\w)' + re.escape(norm(name)) + r'(?!\w)', '', remainder, count=1)
+            remainder = ' '.join(remainder.strip(' |,;()[]').split())
+            if remainder:
+                if not unit or not appears(unit, remainder):
+                    raise ReviewError('unit_not_at_source')
+                inline_unit_verified = True
+            break
+
+    aligned_headers = list(_aligned_header_cells(rows, row, len(row_cells))) if column is not None else []
+    aligned_header_ids = {
+        entry['evidence_id'] for entry in rows
+        if column is not None and entry['role'] == 'header'
+        and entry['source_file_id'] == row['source_file_id']
+        and any(len(cells(line)) == len(row_cells) for line in entry['quote'].splitlines())
+    }
+
+    if not unit:
         raise ReviewError('unit_not_at_source')
-    direction_text = '\n'.join(item['quote'] for item in rows if item['role'] in ('row', 'direction', 'header'))
-    if direction not in DIRECTION or not re.search(DIRECTION[direction], direction_text, re.IGNORECASE):
+    if not inline_unit_verified:
+        unit_sources = []
+        if column is not None:
+            # Row cells may supply a shared Unit column (non-numeric cells only), not another value cell like "5 kg".
+            unit_sources.extend(
+                cell for idx, cell in enumerate(row_cells)
+                if idx != column - 1 and not _cell_has_number(cell)
+            )
+            # Aligned header lines may only supply a unit from the selected column's own header cell.
+            for header_cells, col_header in aligned_headers:
+                unit_sources.append(col_header)
+                other_headers = [cell for idx, cell in enumerate(header_cells) if idx != column - 1]
+                hints = _header_unit_hint(col_header, other_headers=other_headers, claimed_unit=unit)
+                if hints and not appears(unit, col_header) and not any(
+                    appears(unit, cell) for idx, cell in enumerate(row_cells)
+                    if idx != column - 1 and not _cell_has_number(cell)
+                ):
+                    raise ReviewError('unit_not_at_source')
+        else:
+            unit_sources.append(row['quote'])
+        for item in rows:
+            if item['role'] == 'footnote':
+                unit_sources.append(item['quote'])
+            elif item['role'] == 'header' and item['evidence_id'] not in aligned_header_ids:
+                unit_sources.append(item['quote'])
+            elif item['role'] == 'row' and item['evidence_id'] != row['evidence_id']:
+                unit_sources.append(item['quote'])
+        if not any(appears(unit, text) for text in unit_sources):
+            raise ReviewError('unit_not_at_source')
+
+    if direction not in DIRECTION:
         raise ReviewError('direction_not_at_source')
+    opposite = 'output' if direction == 'input' else 'input'
+    # If the selected column's own header explicitly states the opposite direction (e.g. "Output (t)"), reject.
+    for _, col_header in aligned_headers:
+        if (re.search(DIRECTION[opposite], col_header, re.IGNORECASE)
+                and not re.search(DIRECTION[direction], col_header, re.IGNORECASE)):
+            raise ReviewError('direction_not_at_source')
+    direction_sources = []
+    for item in rows:
+        if item['role'] == 'header' and item['evidence_id'] in aligned_header_ids:
+            for line in item['quote'].splitlines():
+                hcells = cells(line)
+                if len(hcells) == len(row_cells):
+                    direction_sources.append(hcells[column - 1])
+                else:
+                    direction_sources.append(line)
+        elif item['role'] in ('row', 'direction', 'header'):
+            direction_sources.append(item['quote'])
+    if not re.search(DIRECTION[direction], '\n'.join(direction_sources), re.IGNORECASE):
+        raise ReviewError('direction_not_at_source')
+
+    context = '\n'.join(item['quote'] for item in rows)
     extra = {field: option(candidate, field) for field in ('pathway', 'activity', 'basis', 'scenario')}
     if any(value and not appears(value, context) for value in extra.values()):
         raise ReviewError('context_not_at_source')
     scenario = extra['scenario']
     if scenario and column:
-        for header in (entry for entry in rows if entry['role'] == 'header' and
-                       entry['source_file_id'] == row['source_file_id'] and '\n' not in entry['quote']):
-            header_cells = cells(header['quote'])
-            if (len(header_cells) == len(cells(row['quote'])) and appears(scenario, header['quote'])
-                    and not appears(scenario, header_cells[column - 1])):
+        for header_cells, col_header in aligned_headers:
+            header_line = ' | '.join(header_cells)
+            if appears(scenario, header_line) and not appears(scenario, col_header):
                 raise ReviewError('scenario_column_mismatch')
     amount, kind = quantity(raw)
     return dict(title=document.get('title'), document_id=document['document_id'], flow_name=name,
@@ -187,11 +333,33 @@ def get_assumption(candidate, rows, document):
     if field not in FIELDS:
         raise ReviewError('invalid_assumption_field')
     unit = option(candidate, 'unit')
+    indexed_rows = [row for row in rows if row['column_index']]
+    aligned_headers = []
+    aligned_header_ids = set()
+    for row in indexed_rows:
+        rcells = cells(row['quote'])
+        aligned_headers.extend(_aligned_header_cells(rows, row, len(rcells)))
+        for entry in rows:
+            if (entry['role'] == 'header' and entry['source_file_id'] == row['source_file_id']
+                    and any(len(cells(line)) == len(rcells) for line in entry['quote'].splitlines())):
+                aligned_header_ids.add(entry['evidence_id'])
     if (not value or not any(appears(value, cells(row['quote'])[row['column_index'] - 1]
-                                     if row['column_index'] else row['quote']) for row in rows)
-            or (unit and not any(appears(unit, row['quote']) for row in rows))
-            or (scenario and not any(appears(scenario, row['quote']) for row in rows))):
+                                     if row['column_index'] else row['quote']) for row in rows)):
         raise ReviewError('assumption_value_not_at_source')
+    if unit:
+        unit_texts = [col_header for _, col_header in aligned_headers]
+        for row in rows:
+            if row['role'] == 'header' and row['evidence_id'] in aligned_header_ids:
+                continue
+            unit_texts.append(row['quote'])
+        if not any(appears(unit, text) for text in unit_texts):
+            raise ReviewError('assumption_value_not_at_source')
+    if scenario:
+        if not any(appears(scenario, row['quote']) for row in rows):
+            raise ReviewError('assumption_value_not_at_source')
+        for header_cells, col_header in aligned_headers:
+            if appears(scenario, ' | '.join(header_cells)) and not appears(scenario, col_header):
+                raise ReviewError('assumption_value_not_at_source')
     if unit and not appears(unit, value):
         value = f'{value} {unit}'
     return dict(document_id=document['document_id'], title=document.get('title'), field=field,

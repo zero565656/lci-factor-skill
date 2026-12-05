@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from background import ASSETS, LOW_SCORE_THRESHOLD, WEB_SEARCH_PROMPT, normalized, recommend
+from background import (ASSETS, LOW_SCORE_THRESHOLD, WEB_SEARCH_PROMPT, _model, _region, _scope,
+                        _unit, normalized, recommend)
+from background_pipeline import _load_factors, _resolve_process_row
 from background_store import open_database
 from extraction_workbook import write_workbook
 
@@ -273,10 +275,9 @@ def _build_workbook_rows(flow_records: list[dict]) -> list[dict]:
                 'document_id': flow.get('document_id'),
                 'title': flow.get('title'),
                 'flow_name': flow.get('flow_name'),
+                'pathway': _flow_pathway(flow),
                 'process_name': candidate.get('name'),
-                'reference_product': (candidate.get('product') or {}).get('name'),
                 'region': candidate.get('region'),
-                'system_model': candidate.get('system_model'),
                 'dataset_version': result.get('dataset_version'),
                 'score': candidate.get('score'),
                 'grade': candidate.get('grade'),
@@ -286,6 +287,78 @@ def _build_workbook_rows(flow_records: list[dict]) -> list[dict]:
                 'factor_unit': _format_factor_unit(factors),
             })
     return rows
+
+
+def _bind_pipeline_result(connection, result: dict, query: dict, database: dict) -> dict:
+    flow_id = query['flow_id']
+    wrong = f'{flow_id} 的 pipeline_result 与当前清单流不匹配，请为这条流重新运行 finalize'
+    if (not isinstance(result, dict) or result.get('stage') != 'background_recommendation'
+            or not isinstance(result.get('recommendations'), list)
+            or not isinstance(result.get('web_search'), dict)):
+        raise ValueError(f'{flow_id} 的 pipeline_result 须为 background_pipeline.py finalize 输出。')
+    bound = result.get('query')
+    if not isinstance(bound, dict) or bound.get('flow_id') != flow_id:
+        raise ValueError(f'{wrong}，并传入正确的 flow_id。')
+    if result.get('dataset_fingerprint') != database['dataset_fingerprint']:
+        raise ValueError(f'{wrong}，dataset_fingerprint 与当前本地库不一致。')
+    targets = {normalized(value) for field in ('product', 'product_name_en', 'product_name_cn')
+               if isinstance(value := bound.get(field), str) and value.strip()}
+    if normalized(query['product']) not in targets:
+        raise ValueError(f'{wrong}，目标产品不一致。')
+
+    bound_region = bound.get('region') or bound.get('geography')
+    if query.get('region') and bound_region and _region(str(query['region'])) != _region(str(bound_region)):
+        raise ValueError(f'{wrong}，目标地区不一致。')
+    for field, canonical, label in (('unit', _unit, '单位'), ('system_model', _model, '系统模型'),
+                                    ('year', str, '年份'), ('scope', normalized, '过程范围'),
+                                    ('technology', normalized, '工艺')):
+        if (query.get(field) and bound.get(field)
+                and canonical(str(query[field])) != canonical(str(bound[field]))):
+            raise ValueError(f'{wrong}，目标{label}不一致。')
+
+    unit = query.get('unit') or bound.get('unit')
+    model = query.get('system_model') or bound.get('system_model')
+    scope = query.get('scope') or bound.get('scope')
+    recommendations = []
+    for candidate in result['recommendations']:
+        if not isinstance(candidate, dict) or not isinstance(pid := candidate.get('process_id'), str) or not pid:
+            raise ValueError(f'{wrong}，缺少 process_id。')
+        try:
+            row = _resolve_process_row(
+                connection,
+                process_id=pid,
+                process_name=candidate.get('name'),
+                geography=candidate.get('region'),
+            )
+        except ValueError as error:
+            raise ValueError(f'{wrong}，过程 {pid} 无法与当前本地库核对。') from error
+        factors = _load_factors(connection, pid)
+        if model and _model(str(model)) != _model(row['system_model']):
+            raise ValueError(f'{wrong}，过程 {pid} 的系统模型不一致。')
+        kind = candidate.get('match_type')
+        if kind not in ('direct', 'upstream_proxy'):
+            raise ValueError(f'{wrong}，过程 {pid} 缺少可识别的匹配类型。')
+        if kind == 'direct':
+            ref_unit = factors['reference_unit']
+            if unit and ref_unit and _unit(str(unit)) != _unit(ref_unit):
+                raise ValueError(f'{wrong}，直接匹配过程 {pid} 的参考单位不一致。')
+            if scope and scope != _scope(row):
+                raise ValueError(f'{wrong}，直接匹配过程 {pid} 的过程范围不一致。')
+
+        facts = {key: row[key] for key in ('native_process_id', 'native_product_id', 'name',
+                                          'year', 'system_model', 'version', 'source_url', 'process_type')}
+        refreshed = dict(candidate, **facts, region=row['region'] or '',
+                         technology=row['technology'] or '', description=row['description'] or '',
+                         product={'product_id': row['product_id'], 'name': row['product_name'],
+                                  'name_zh': row['product_name_zh']},
+                         factors=factors)
+        if kind == 'upstream_proxy':
+            proxy = candidate.get('proxy_difference') or {}
+            refreshed['proxy_difference'] = dict(proxy, target_product=query['product'],
+                                                  proxy_product=row['product_name'],
+                                                  proxy_unit=factors['reference_unit'])
+        recommendations.append(refreshed)
+    return dict(result, dataset_version=database['dataset_version'], recommendations=recommendations)
 
 
 def recommend_export_flows(export_data: dict, *, database_path: Path, vector_path: Path | None = None,
@@ -307,6 +380,7 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
     low_score_prompts = []
 
     with closing(open_database(database_path)) as connection:
+        database = dict(connection.execute('SELECT key, value FROM metadata'))
         for flow in selection['selected']:
             fid = flow['flow_id']
             override = per_flow.get(fid, {})
@@ -346,10 +420,7 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
                     result = raw_pr
                 else:
                     raise ValueError(f'{fid} 的 pipeline_result 须为路径或 JSON 对象。')
-                if (not isinstance(result, dict) or result.get('stage') != 'background_recommendation'
-                        or not isinstance(result.get('recommendations'), list)
-                        or not isinstance(result.get('web_search'), dict)):
-                    raise ValueError(f'{fid} 的 pipeline_result 须为 background_pipeline.py finalize 输出。')
+                result = _bind_pipeline_result(connection, result, query, database)
             else:
                 result = recommend(
                     connection,
@@ -436,7 +507,7 @@ def main(argv=None):
     rec_cmd.add_argument('--export', type=Path, required=True)
     rec_cmd.add_argument('--database', type=Path, default=ASSETS / 'background.sqlite')
     rec_cmd.add_argument('--vectors', type=Path)
-    rec_cmd.add_argument('--embedding', choices=('keyword', 'jina'), default='keyword')
+    rec_cmd.add_argument('--embedding', choices=('auto', 'keyword', 'jina'), default='auto')
     rec_cmd.add_argument('--flow-id', action='append', default=[])
     rec_cmd.add_argument('--flow-name', action='append', default=[])
     rec_cmd.add_argument('--auto-inputs', action='store_true')

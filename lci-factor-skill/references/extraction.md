@@ -68,9 +68,9 @@ python -X utf8 .\lci-factor-skill\scripts\extraction.py export --job '.\runs\<�
 
 | 工作表 | 内容 |
 | --- | --- |
-| 建模假设 | `ID`、文献名称、系统边界、功能单位、参考产品、地理范围、影响评价方法、影响类别、影响结果 |
-| LCI | `ID`、`Title`、`Flow name`、`Input/Output`、`Amount`、`Unit`、`Pathway`、`Activity` |
+| 建模假设 | 文献名称、系统边界、功能单位、参考产品、地理范围、影响评价方法、影响类别、影响结果 |
+| LCI | `Title`、`Flow name`、`Input/Output`、`Amount`、`Unit`、`Pathway`、`Activity` |
 
-两张表使用同一套文献 ID。建模假设每篇一行，共同值合并，情景特有值在对应字段中标明情景。LCI 每个流一行，情景写入 `Pathway`。`Amount` 中单值用数值类型，不等式、区间和 `ND` 按原文写成文本。
+建模假设每篇一行，共同值合并，情景特有值在对应字段中标明情景。LCI 每个流一行，情景写入 `Pathway`。`Amount` 中单值用数值类型，不等式、区间和 `ND` 按原文写成文本。内部 `document_id` 与 `flow_id` 保留在 `export-*.json` 回执中，不在 Excel 展示。
 
 每次导出都会在当前任务目录生成新的独立工作簿（不会追加或覆盖历史任务的 Excel），同时保存 `export-*.json` 回执。同一批次包含多篇 PDF 时，默认每篇分别执行一次 `export --draft <单篇草稿>` 各自生成独立工作簿；仅当用户明确要求合并汇总时，才重复传入多个 `--draft` 导出到同一个 Excel。证据、待补项等用于回查的明细保留在任务记录中。验收可在开发目录执行 `python -X utf8 -B -m unittest discover -s tests -v`。解析行号以该次任务中固定的页内容为准。

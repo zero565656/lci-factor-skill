@@ -98,20 +98,23 @@ def _recall(connection, name, products, fingerprint, *, embedding_mode, vector_p
     keywords, exact = _keyword_products(connection, name, products, limit)
     via = {'requested': embedding_mode, 'actual': 'keyword', 'reason': None}
     vectors = []
-    if embedding_mode == 'jina':
+    if embedding_mode in ('jina', 'auto'):
         try:
-            if vector_path is None:
-                raise VectorUnavailable('index_missing')
             settings = {}
+            resolved_key = api_key
             if use_local_settings:
-                api_key, config = load_settings()
+                resolved_key, config = load_settings()
                 settings['options'] = config
-            vectors = rank_products(name, vector_path, dataset_fingerprint=fingerprint,
-                                    product_ids=set(products), api_key=api_key, limit=limit, **settings)
+            if embedding_mode == 'auto' and not (resolved_key or '').strip():
+                resolved_key = None
+            else:
+                if vector_path is None:
+                    raise VectorUnavailable('index_missing')
+                vectors = rank_products(name, vector_path, dataset_fingerprint=fingerprint,
+                                        product_ids=set(products), api_key=resolved_key, limit=limit, **settings)
+                via['actual'] = 'jina+keyword'
         except VectorUnavailable as error:
             via['reason'] = error.reason
-        else:
-            via['actual'] = 'jina+keyword'
     fused = {}
     for rank_list, weight in ((keywords, 0.3), (vectors, 0.7)):
         for index, product_id in enumerate(rank_list, start=1):
@@ -162,8 +165,12 @@ def _time(requested, available):
     return score, f'年份相差 {delta} 年'
 
 
+def _activity_part(name):
+    return str(name or '').split('|', maxsplit=1)[0].strip()
+
+
 def _scope(row):
-    name = normalized(row['name'])
+    name = normalized(_activity_part(row['name']))
     if name.startswith(('market for ', 'market group for ', 'market activity for ')) or 'market' in normalized(row['process_type']):
         return 'market'
     if 'production' in name or 'production' in normalized(row['process_type']) or 'co generation' in name:
@@ -352,7 +359,7 @@ def main(argv=None):
         parser.add_argument(f'--{flag}')
     parser.add_argument('--year', type=int)
     parser.add_argument('--scope', choices=('market', 'production'))
-    parser.add_argument('--embedding', choices=('keyword', 'jina'), default='keyword')
+    parser.add_argument('--embedding', choices=('auto', 'keyword', 'jina'), default='auto')
     parser.add_argument('--vectors', type=Path)
     parser.add_argument('--upstream-product')
     parser.add_argument('--upstream-reason')

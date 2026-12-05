@@ -19,6 +19,11 @@ from uuid import UUID
 VERSION = '3.9.1'
 SCHEMA_VERSION = '1'
 UNIT = 'kg CO₂ eq'
+MODEL_LABELS = {
+    'Cut-off': 'Allocation, cut-off by classification',
+    'APOS': 'Allocation at the point of substitution',
+    'Consequential': 'Substitution, consequential, long-term',
+}
 DOC_URL = re.compile(r'https://v391\.ecoquery\.ecoinvent\.org/Details/(?:LCI|UPR)/'
                      r'[0-9a-f-]{36}/[0-9a-f-]{36}', re.IGNORECASE)
 LEGACY_LABEL = re.compile(r'\s*\|\s*cutoff\s*,\s*([US])\s*$', re.IGNORECASE)
@@ -36,6 +41,7 @@ SCHEMA = '''
     );
     CREATE INDEX process_product_idx ON processes(product_id);
     CREATE UNIQUE INDEX native_process_idx ON processes(native_process_id,native_product_id,version,system_model);
+    CREATE UNIQUE INDEX process_name_region_idx ON processes(name COLLATE NOCASE,region COLLATE NOCASE);
     CREATE TABLE process_sources(
         process_id TEXT NOT NULL REFERENCES processes(process_id),source_url TEXT,process_type TEXT,
         source TEXT,source_row TEXT,native_source TEXT
@@ -113,19 +119,52 @@ def _row_stream(path):
                 yield index, None, raw
 
 
-def _legacy_metadata(label, raw):
+def _activity_name(name):
+    return clean(name).split('|', maxsplit=1)[0].strip()
+
+
+def _format_process_name(name, product, system_model, process_type=None):
+    """Preserve the unsplit ecoinvent process label: 'activity | reference product | Cutoff, S'."""
+    name = clean(name)
+    product = clean(product)
+    if not name:
+        return ''
+    if LEGACY_LABEL.search(name):
+        return name
+    if system_model == 'Cut-off':
+        kind = 'U' if clean(process_type).upper() in {'U', 'UNIT', '单元过程'} else 'S'
+        return f'{name} | {product} | Cutoff, {kind}' if product else f'{name} | Cutoff, {kind}'
+    if re.search(rf'\|\s*{re.escape(system_model)}\s*$', name, re.IGNORECASE):
+        return name
+    return f'{name} | {product} | {system_model}' if product else f'{name} | {system_model}'
+
+
+def _clean_source(source, version=VERSION, system_model=None):
+    """Strip local machine paths from source provenance while retaining workbook and sheet name."""
+    text = clean(source)
+    if not text:
+        return ''
+    if '#' in text and ('\\' in text or '/' in text):
+        file_part, sheet = text.rsplit('#', 1)
+        filename = re.split(r'[\\/]', file_part)[-1]
+        return f'{filename}#{sheet}'
+    return text
+
+
+def _legacy_metadata(label, raw, *, require_url=True):
     if not label:
         return None
     kind = LEGACY_LABEL.search(label)
     description = clean(raw.get('description'))
     link = DOC_URL.search(description)
     product = clean(raw.get('product_name'))
-    if not kind or not link or not product:
+    if not kind or (require_url and not link) or not product:
         return None
-    name = label.split('|', maxsplit=1)[0].strip()
+    full_name = clean(label)
     translations = clean(raw.get('synonyms')).split('|')
-    return dict(name=name, product_name=product, name_zh=translations[-1].strip(),
-                region=clean(raw.get('geography')), source_url=link.group(), system_model='Cut-off',
+    return dict(name=full_name, activity_name=_activity_name(full_name), product_name=product,
+                name_zh=translations[-1].strip(), region=clean(raw.get('geography')),
+                source_url=link.group() if link else None, system_model='Cut-off',
                 version=VERSION, description=description, technology=clean(raw.get('technology')),
                 process_type=clean(raw.get('process_type')) or kind[1].upper())
 
@@ -152,30 +191,43 @@ def _csv_records(path):
 
 
 def _enrichment_key(record):
-    return (normalize(record.get('name')), normalize(record.get('product_name')),
+    activity = record.get('activity_name') or _activity_name(record.get('name'))
+    return (normalize(activity), normalize(record.get('product_name')),
             normalize(record.get('region')), record.get('system_model'))
 
 
 def _legacy_enrichments(path):
-    candidates, translations = defaultdict(lambda: defaultdict(list)), defaultdict(set)
+    candidates = defaultdict(lambda: defaultdict(lambda: ([], [])))
+    translations = defaultdict(set)
     if path:
         for _, label, raw in _row_stream(path):
-            record = _legacy_metadata(label, raw)
+            record = _legacy_metadata(label, raw, require_url=False)
             if not record:
                 continue
             if record['name_zh']:
                 translations[normalize(record['product_name'])].add(record['name_zh'])
             key = _enrichment_key(record)
             kind = LEGACY_LABEL.search(label)[1].upper()
-            matches = candidates[key][kind]
-            if len(matches) < 2:
-                matches.append(record)
+            with_url, without_url = candidates[key][kind]
+            bucket = with_url if record['source_url'] else without_url
+            if len(bucket) < 2:
+                bucket.append(record)
     processes = {}
     for key, ranked in candidates.items():
-        # Prefer the cumulative LCI description for a cumulative LCIA record.
-        matches = ranked.get('S') or ranked['U']
-        if len(matches) == 1:
-            processes[key] = matches[0]
+        # Prefer the cumulative LCI ('S') description, and URL-backed entries over plain entries.
+        chosen = None
+        for kind in ('S', 'U'):
+            if kind not in ranked:
+                continue
+            with_url, without_url = ranked[kind]
+            if len(with_url) == 1:
+                chosen = with_url[0]
+                break
+            if not with_url and len(without_url) == 1:
+                chosen = without_url[0]
+                break
+        if chosen is not None:
+            processes[key] = chosen
     return processes, translations
 
 
@@ -212,11 +264,11 @@ def _import_processes(db, path, aliases, mapping, enrichment, translations):
             excluded += 1
             continue
         native_process, native_product, version, system = _identity(supplied)
-        name = clean(supplied.get('name') or supplied.get('process_name'))
+        raw_name = clean(supplied.get('name') or supplied.get('process_name'))
         product = clean(supplied.get('product_name'))
         uri = clean(supplied.get('source_url'))
-        source = clean(supplied.get('source')) or (path.name if uri else '')
-        if not name or not product or not source:
+        source = _clean_source(supplied.get('source'), version, system) or (path.name if uri else '')
+        if not raw_name or not product or not source:
             raise ValueError(f'{path.name}:{index}: process name, product and source are required')
         identity = (native_process, native_product, version, system)
         process_id = 'prc-' + _digest(identity if native_process else [label, raw])[:24]
@@ -234,18 +286,24 @@ def _import_processes(db, path, aliases, mapping, enrichment, translations):
         if supplied.get('name_zh'):
             names[product_key].add(clean(supplied['name_zh']))
         aliases[product_key].update(value for value in (supplied.get('aliases') or []) if isinstance(value, str))
-        original = enrichment.get(_enrichment_key(dict(supplied, name=name, system_model=system))) or {}
+        original = enrichment.get(_enrichment_key(dict(supplied, name=raw_name, system_model=system))) or {}
+        process_type = clean(supplied.get('process_type'))
+        if not process_type:
+            process_type = '系统过程' if (native_process and system == 'Cut-off') else clean(original.get('process_type'))
+        name = _format_process_name(raw_name, product, system, process_type)
+        doc_url = uri or original.get('source_url') or None
         record = dict(
             process_id=process_id, product_id=product_id, native_process_id=native_process,
             native_product_id=native_product, name=name, region=clean(supplied.get('region')),
             technology=clean(supplied.get('technology') or original.get('technology')),
             year=_year((audit or {}).get('year') or supplied.get('year')), system_model=system, version=version,
             reference_unit=clean((audit or {}).get('reference_unit') or supplied.get('reference_unit')) or None,
-            source_url=uri or None, description=clean(supplied.get('description') or original.get('description')),
-            process_type=clean(supplied.get('process_type') or original.get('process_type')),
+            source_url=doc_url, description=clean(supplied.get('description') or original.get('description')),
+            process_type=process_type,
             source=source, source_row=clean(supplied.get('source_row')) or str(index),
-            native_source=clean((audit or {}).get('source') or supplied.get('native_source')) or (source if native_process else None),
-            metadata_source_url=original.get('source_url'),
+            native_source=_clean_source((audit or {}).get('source') or supplied.get('native_source'), version, system)
+            or (source if native_process else None),
+            metadata_source_url=None if doc_url == original.get('source_url') else original.get('source_url'),
             reference_quantity=_number(supplied['reference_quantity'], nonzero=True)
             if clean(supplied.get('reference_quantity')) else None,
         )
@@ -258,10 +316,13 @@ def _import_processes(db, path, aliases, mapping, enrichment, translations):
                 raise ValueError(f'{path.name}:{index}: ambiguous native process identity')
             process_id = previous['process_id']
         else:
-            db.execute(f"INSERT INTO processes VALUES ({','.join('?' for _ in PROCESS_FIELDS)})",
-                       [record[field] for field in PROCESS_FIELDS])
-        db.execute('INSERT INTO process_sources VALUES (?,?,?,?,?,?)', (process_id, uri or None,
-                   record['process_type'], record['source'], record['source_row'], record['native_source']))
+            try:
+                db.execute(f"INSERT INTO processes VALUES ({','.join('?' for _ in PROCESS_FIELDS)})",
+                           [record[field] for field in PROCESS_FIELDS])
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f'{path.name}:{index}: duplicate process name and region {name!r} ({record["region"]!r})') from exc
+        db.execute('INSERT INTO process_sources VALUES (?,?,?,?,?,?)', (process_id, None,
+                   record['process_type'], record['source'], record['source_row'], None))
     if mapping:
         raise ValueError('Crosswalk references unregistered process IDs')
     for key, name in products.items():
@@ -294,7 +355,8 @@ def _import_factors(db, path):
                              identity).fetchone()
         if not process:
             raise ValueError(f'{path.name}:{index}: no verified native activity and product match')
-        ref_unit, source = clean(row.get('reference_unit')), clean(row.get('source'))
+        ref_unit = clean(row.get('reference_unit'))
+        source = _clean_source(row.get('source'), identity[2], identity[3])
         ref_amount = _number(row.get('reference_quantity'), nonzero=True)
         numerator = re.sub(r'[^a-z0-9]', '', normalize(row.get('numerator_unit')))
         if (numerator != 'kgco2eq' or not ref_unit or not source
@@ -335,25 +397,28 @@ def build_database(path, *, process_path, aliases_path=None, process_map_path=No
     os.close(descriptor)
     scratch = Path(temporary)
     try:
-        with closing(sqlite3.connect(scratch)) as db, db:
+        with closing(sqlite3.connect(scratch)) as db:
             db.row_factory = sqlite3.Row
+            db.execute('PRAGMA page_size=16384')
             db.execute('PRAGMA foreign_keys=ON')
-            db.executescript(SCHEMA)
-            excluded = _import_processes(db, process_path, aliases, mapping, enrichment, translations)
-            _import_factors(db, factors_path)
-            counts = {f'{key}_count': db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-                      for key, table in (('product', 'products'), ('process', 'processes'), ('factor', 'factors'))}
-            if not counts['process_count']:
-                raise ValueError('No verified ecoinvent 3.9.1 process rows were imported')
-            counts['excluded_unverified_process_count'] = excluded
-            for field in ('gwp100', 'gwp500'):
-                counts[f'{field}_count'] = db.execute(f'SELECT count({field}) FROM factors').fetchone()[0]
-            metadata = dict(schema_version=SCHEMA_VERSION, dataset_version=VERSION, dataset_name='ecoinvent',
-                            dataset_fingerprint=_digest([SCHEMA_VERSION, VERSION, inputs]),
-                            factor_status='lcia_imported' if counts['factor_count'] else 'process_only',
-                            source_inputs=json.dumps(inputs, ensure_ascii=False),
-                            license_note=license_note or 'Local use subject to the ecoinvent data license.', **counts)
-            db.executemany('INSERT INTO metadata VALUES (?,?)', [(key, str(value)) for key, value in metadata.items()])
+            with db:
+                db.executescript(SCHEMA)
+                excluded = _import_processes(db, process_path, aliases, mapping, enrichment, translations)
+                _import_factors(db, factors_path)
+                counts = {f'{key}_count': db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+                          for key, table in (('product', 'products'), ('process', 'processes'), ('factor', 'factors'))}
+                if not counts['process_count']:
+                    raise ValueError('No verified ecoinvent 3.9.1 process rows were imported')
+                counts['excluded_unverified_process_count'] = excluded
+                for field in ('gwp100', 'gwp500'):
+                    counts[f'{field}_count'] = db.execute(f'SELECT count({field}) FROM factors').fetchone()[0]
+                metadata = dict(schema_version=SCHEMA_VERSION, dataset_version=VERSION, dataset_name='ecoinvent',
+                                dataset_fingerprint=_digest([SCHEMA_VERSION, VERSION, 'full-name-v2', inputs]),
+                                factor_status='lcia_imported' if counts['factor_count'] else 'process_only',
+                                source_inputs=json.dumps(inputs, ensure_ascii=False),
+                                license_note=license_note or 'Local use subject to the ecoinvent data license.', **counts)
+                db.executemany('INSERT INTO metadata VALUES (?,?)', [(key, str(value)) for key, value in metadata.items()])
+            db.execute('VACUUM')
             if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('SQLite integrity verification failed')
         scratch.replace(path)

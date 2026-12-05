@@ -153,8 +153,10 @@ def _write_scores(archive, sheet, shared, staging, provenance):
             identity = dict(native_process_id=activity, native_product_id=product, version=VERSION,
                             system_model=MODEL, reference_unit=values['E'], source=provenance,
                             source_row=number)
-            process = dict(identity, name=values['B'], product_name=values['D'], region=values['C'],
-                           reference_quantity=values['F'])
+            full_name = f"{values['B']} | {values['D']} | Cutoff, S"
+            process = dict(identity, name=full_name, activity_name=values['B'],
+                           product_name=values['D'], region=values['C'],
+                           process_type='系统过程', reference_quantity=values['F'])
             processes.write(json.dumps(process, ensure_ascii=False) + '\n')
             factor = {key: values.get(column, '') for key, column in indicators.items()}
             numbers = [_decimal(value, number, key) for key, value in factor.items() if value]
@@ -178,7 +180,7 @@ def convert_workbook(source, destination):
         shared = _shared_strings(archive)
         _verify_release(archive, sheets['read me'][1], shared)
         name, lcia = sheets['lcia']
-        provenance = f'{source}#{name}'
+        provenance = f'{source.name}#{name}'
         destination.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=destination.parent) as directory:
             staging = Path(directory) / 'normalized'

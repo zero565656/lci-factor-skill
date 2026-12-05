@@ -5,7 +5,7 @@ Each LLM prompt node (01-extract-input, 02-filter-flow, 03-filter-process, 04-sc
 JSON through the deterministic database commands in this script:
 
   1. recall-products : LCA alias standardization + bilingual hybrid recall (Top 20 products)
-  2. list-processes  : Expand chosen reference_products to lightweight {process_name, geography} list (<=500)
+  2. list-processes  : Expand chosen reference_products to lightweight, ID-bearing process candidates
   3. fetch-details   : Fetch full description/technology for chosen processes (strictly WITHOUT GWP values)
   4. finalize        : Validate PROMPT_SCORE output, merge direct + optional fallback, enforce >=40 Top 3,
                        backfill verified GWP100/GWP500 from SQLite, and emit fallback / 65-pt web_search signals
@@ -17,7 +17,8 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from background import ASSETS, LOW_SCORE_THRESHOLD, SCORE_LIMITS, WEB_SEARCH_PROMPT, normalized
+from background import (ASSETS, EUROPE, LOW_SCORE_THRESHOLD, SCORE_LIMITS, WEB_SEARCH_PROMPT,
+                        _model, _region, normalized)
 from background_store import open_database, tokenize
 from background_vectors import VectorUnavailable, load_settings, rank_products
 
@@ -123,21 +124,24 @@ def recall_products(connection, *, product_en: str = '', product_cn: str = '',
     # Semantic channel (0.7 weight, using standardized English query matching recommend_RAG.py)
     via = {'requested': embedding_mode, 'actual': 'keyword', 'reason': None}
     vector_ids = []
-    if embedding_mode == 'jina':
+    if embedding_mode in ('jina', 'auto'):
         try:
-            if vector_path is None:
-                raise VectorUnavailable('index_missing')
             settings = {}
+            resolved_key = api_key
             if use_local_settings:
-                api_key, config = load_settings()
+                resolved_key, config = load_settings()
                 settings['options'] = config
-            semantic_query = query_en or query_cn
-            vector_ids = rank_products(semantic_query, vector_path, dataset_fingerprint=fingerprint,
-                                       product_ids=set(products), api_key=api_key, limit=limit, **settings)
+            if embedding_mode == 'auto' and not (resolved_key or '').strip():
+                resolved_key = None
+            else:
+                if vector_path is None:
+                    raise VectorUnavailable('index_missing')
+                semantic_query = query_en or query_cn
+                vector_ids = rank_products(semantic_query, vector_path, dataset_fingerprint=fingerprint,
+                                           product_ids=set(products), api_key=resolved_key, limit=limit, **settings)
+                via['actual'] = 'jina+keyword'
         except VectorUnavailable as error:
             via['reason'] = error.reason
-        else:
-            via['actual'] = 'jina+keyword'
 
     # RRF fusion: semantic 0.7, keyword 0.3, rrf_k=60 (aligned with recommend_RAG.py)
     fused: dict[str, float] = {}
@@ -167,50 +171,91 @@ def recall_products(connection, *, product_en: str = '', product_cn: str = '',
     }
 
 
-def list_processes(connection, product_names: list[str], *, system_model: str | None = None,
-                   limit: int = 500) -> dict:
-    """Node 4 bridge: expand selected reference_products into lightweight {process_name, geography} list."""
+def list_processes(connection, product_names: list[str], *, geography: str | None = None,
+                   system_model: str | None = None, limit: int = 500) -> dict:
+    """Filter by product in SQL, prioritize target geography and market processes, then apply limit."""
     wanted = [normalized(name) for name in product_names if normalized(name)]
     if not wanted:
         return {'stage': 'list_processes', 'pipeline_version': PIPELINE_VERSION,
                 'count': 0, 'reference_processes': [], 'processes': []}
     wanted_set = set(wanted)
-    rows = connection.execute('''
+    product_ids = [
+        row['product_id'] for row in connection.execute('SELECT product_id, name FROM products')
+        if normalized(row['name']) in wanted_set
+    ]
+    if not product_ids:
+        return {'stage': 'list_processes', 'pipeline_version': PIPELINE_VERSION,
+                'selected_products': product_names, 'count': 0, 'reference_processes': [], 'processes': []}
+
+    marks = ','.join('?' for _ in product_ids)
+    where = [f'p.product_id IN ({marks})']
+    params: list = list(product_ids)
+    if system_model:
+        target_model = _model(system_model)
+        canonical_models = {'cutoff': 'Cut-off', 'apos': 'APOS', 'consequential': 'Consequential'}
+        where.append('lower(p.system_model) = lower(?)')
+        params.append(canonical_models.get(target_model, system_model.strip()))
+
+    market_expr = (
+        "(CASE WHEN lower(p.name) LIKE 'market for %' "
+        "OR lower(p.name) LIKE 'market group for %' "
+        "OR lower(p.name) LIKE 'market activity for %' THEN 0 ELSE 1 END)"
+    )
+    target_geo = _region(geography) if geography else ''
+    order_params: list = []
+    if target_geo:
+        geo_cases = ['WHEN lower(coalesce(p.region, \'\')) = ? THEN 0']
+        order_params.append(target_geo)
+        if len(target_geo) == 2:
+            geo_cases.append("WHEN lower(coalesce(p.region, '')) LIKE ? THEN 1")
+            order_params.append(f'{target_geo}-%')
+        if target_geo in EUROPE:
+            geo_cases.append("WHEN lower(coalesce(p.region, '')) IN ('rer', 'europe without switzerland') "
+                             "OR lower(coalesce(p.region, '')) LIKE 'europe%' THEN 1")
+        elif target_geo == 'rer':
+            eu_marks = ','.join('?' for _ in sorted(EUROPE))
+            geo_cases.append(f"WHEN lower(coalesce(p.region, '')) IN ({eu_marks}) THEN 1")
+            order_params.extend(sorted(EUROPE))
+        geo_cases.append("WHEN lower(coalesce(p.region, '')) IN ('glo', 'row') THEN 2")
+        geo_rank_expr = f"(CASE {' '.join(geo_cases)} ELSE 3 END)"
+        order_sql = f'{geo_rank_expr}, {market_expr}, p.name, p.region, p.process_id'
+    else:
+        default_geo_expr = (
+            "(CASE lower(coalesce(p.region, '')) "
+            "WHEN 'cn' THEN 0 WHEN 'glo' THEN 1 WHEN 'row' THEN 2 WHEN 'rer' THEN 3 ELSE 4 END)"
+        )
+        order_sql = f'{market_expr}, {default_geo_expr}, p.name, p.region, p.process_id'
+
+    sql = f'''
         SELECT p.process_id, p.name AS process_name, p.region AS geography,
-               p.system_model, p.process_type, pr.name AS product_name
+               p.system_model, pr.name AS product_name
         FROM processes p
         JOIN products pr ON p.product_id = pr.product_id
-        ORDER BY p.name, p.region, p.process_id
-    ''')
-    seen = set()
+        WHERE {' AND '.join(where)}
+        ORDER BY {order_sql}
+        LIMIT ?
+    '''
+    rows = connection.execute(sql, (*params, *order_params, limit)).fetchall()
     processes = []
     reference_processes = []
     for row in rows:
-        if normalized(row['product_name']) not in wanted_set:
-            continue
-        if system_model and normalized(row['system_model']) != normalized(system_model):
-            continue
-        pair = (row['process_name'], row['geography'] or '')
-        if pair in seen:
-            continue
-        seen.add(pair)
+        geo = row['geography'] or ''
         processes.append({
             'process_id': row['process_id'],
             'process_name': row['process_name'],
-            'geography': row['geography'] or '',
+            'geography': geo,
             'product_name': row['product_name'],
             'system_model': row['system_model'],
         })
         reference_processes.append({
             'process_name': row['process_name'],
-            'geography': row['geography'] or '',
+            'geography': geo,
         })
-        if len(processes) >= limit:
-            break
     return {
         'stage': 'list_processes',
         'pipeline_version': PIPELINE_VERSION,
         'selected_products': product_names,
+        'target_geography': geography or '',
         'count': len(processes),
         'reference_processes': reference_processes,
         'processes': processes,
@@ -219,6 +264,8 @@ def list_processes(connection, product_names: list[str], *, system_model: str | 
 
 def _resolve_process_row(connection, *, process_id: str | None = None,
                          process_name: str | None = None, geography: str | None = None):
+    name_clean = (process_name or '').strip()
+    geo_clean = (geography or '').strip()
     if process_id:
         row = connection.execute('''
             SELECT p.*, pr.name AS product_name, pr.name_zh AS product_name_zh
@@ -226,29 +273,23 @@ def _resolve_process_row(connection, *, process_id: str | None = None,
             WHERE p.process_id = ?
         ''', (process_id,)).fetchone()
         if row:
+            if ((name_clean and name_clean.casefold() != row['name'].casefold())
+                    or (geo_clean and geo_clean.casefold() != (row['region'] or '').casefold())):
+                raise ValueError(f'候选过程名称或地区与 process_id {process_id} 不一致。')
             return row
         raise ValueError(f'未在本地库找到指定的 process_id: {process_id}')
-    name_clean = (process_name or '').strip()
-    geo_clean = (geography or '').strip()
     if not name_clean:
         raise ValueError('候选过程缺少 process_name。')
     rows = connection.execute('''
         SELECT p.*, pr.name AS product_name, pr.name_zh AS product_name_zh
         FROM processes p JOIN products pr ON p.product_id = pr.product_id
-        WHERE p.name = ? AND coalesce(p.region, '') = ?
-        ORDER BY p.process_id
+        WHERE p.name = ? COLLATE NOCASE AND coalesce(p.region, '') = ? COLLATE NOCASE
+        LIMIT 2
     ''', (name_clean, geo_clean)).fetchall()
     if not rows:
-        # Case-insensitive fallback match on process_name + geography
-        all_rows = connection.execute('''
-            SELECT p.*, pr.name AS product_name, pr.name_zh AS product_name_zh
-            FROM processes p JOIN products pr ON p.product_id = pr.product_id
-            WHERE lower(p.name) = lower(?) AND lower(coalesce(p.region, '')) = lower(?)
-            ORDER BY p.process_id
-        ''', (name_clean, geo_clean)).fetchall()
-        rows = all_rows
-    if not rows:
         raise ValueError(f'未在本地库找到过程: {name_clean!r} ({geo_clean!r})')
+    if len(rows) > 1:
+        raise ValueError(f'过程 {name_clean!r} ({geo_clean!r}) 匹配多条记录，请传入候选列表的 process_id。')
     return rows[0]
 
 
@@ -285,6 +326,7 @@ def fetch_details(connection, *, selections: list[dict] | None = None,
             'system_model': row['system_model'],
             'version': row['version'],
             'reference_unit': row['reference_unit'],
+            'source_url': row['source_url'],
         })
     return {
         'stage': 'fetch_details',
@@ -503,14 +545,15 @@ def main(argv=None):
     rec.add_argument('--vectors', type=Path)
     rec.add_argument('--product-en', default='')
     rec.add_argument('--product-cn', default='')
-    rec.add_argument('--embedding', choices=('keyword', 'jina'), default='keyword')
+    rec.add_argument('--embedding', choices=('auto', 'keyword', 'jina'), default='auto')
     rec.add_argument('--limit', type=int, default=20)
     rec.add_argument('--output', type=Path)
 
-    lst = commands.add_parser('list-processes', help='按 02-filter-flow 选定产品展开轻量过程列表（上限 500）')
+    lst = commands.add_parser('list-processes', help='按 02-filter-flow 选定产品展开轻量过程列表（优先目标地区与市场，上限 500）')
     lst.add_argument('--database', type=Path, default=ASSETS / 'background.sqlite')
     lst.add_argument('--product-name', action='append', default=[])
     lst.add_argument('--flow-filter-json', type=Path)
+    lst.add_argument('--geography', help='目标地区（用于优先排序，防止在 500 条上限前截断）')
     lst.add_argument('--system-model')
     lst.add_argument('--limit', type=int, default=500)
     lst.add_argument('--output', type=Path)
@@ -518,18 +561,24 @@ def main(argv=None):
     det = commands.add_parser('fetch-details', help='按 03-filter-process 选定过程回填完整描述与工艺（不含因子值）')
     det.add_argument('--database', type=Path, default=ASSETS / 'background.sqlite')
     det.add_argument('--process-filter-json', type=Path)
-    det.add_argument('--pick', action='append', default=[], help='免落盘传参，格式: "process_name|geography"')
+    det.add_argument('--pick', action='append', default=[], help='免落盘传参，格式: "完整过程名|地区"（例如 "clinker production | clinker | Cutoff, S|RoW"）')
     det.add_argument('--process-id', action='append', default=[])
     det.add_argument('--output', type=Path)
 
     fin = commands.add_parser('finalize', help='校验 04-score 打分、合并回退轮、回填真实 GWP100/GWP500 并路由')
     fin.add_argument('--database', type=Path, default=ASSETS / 'background.sqlite')
     fin.add_argument('--query-json', type=Path)
+    fin.add_argument('--product', help='原始清单流名（可选，供批量回执核对）')
     fin.add_argument('--product-en')
     fin.add_argument('--product-cn')
     fin.add_argument('--industry')
     fin.add_argument('--geography')
     fin.add_argument('--flow-id')
+    fin.add_argument('--unit')
+    fin.add_argument('--scope', choices=('production', 'market'))
+    fin.add_argument('--system-model')
+    fin.add_argument('--year', type=int)
+    fin.add_argument('--technology')
     fin.add_argument('--retrieval-mode', default='keyword')
     fin.add_argument('--direct-scores', type=Path)
     fin.add_argument('--direct-scores-json', help='免落盘直接传入 04-score JSON 数组')
@@ -562,19 +611,21 @@ def main(argv=None):
                             names.append(item.strip())
                         elif isinstance(item, dict) and str(item.get('reference_product') or '').strip():
                             names.append(str(item['reference_product']).strip())
-                result = list_processes(connection, names, system_model=args.system_model, limit=args.limit)
+                result = list_processes(connection, names, geography=args.geography,
+                                        system_model=args.system_model, limit=args.limit)
             elif args.command == 'fetch-details':
                 selections = list(_read_json(args.process_filter_json)) if args.process_filter_json else []
                 for spec in args.pick:
                     name_part, sep, geo_part = spec.rpartition('|')
-                    if not sep:
+                    if not sep or geo_part.strip().casefold().startswith('cutoff,'):
                         selections.append({'process_name': spec.strip(), 'geography': ''})
                     else:
                         selections.append({'process_name': name_part.strip(), 'geography': geo_part.strip()})
                 result = fetch_details(connection, selections=selections, process_ids=args.process_id)
             else:
                 query = _read_json(args.query_json) if args.query_json else {}
-                for key in ('product_en', 'product_cn', 'industry', 'geography', 'flow_id'):
+                for key in ('product', 'product_en', 'product_cn', 'industry', 'geography', 'flow_id', 'unit',
+                            'scope', 'system_model', 'year', 'technology'):
                     val = getattr(args, key)
                     if val is not None:
                         target_key = {'product_en': 'product_name_en', 'product_cn': 'product_name_cn'}.get(key, key)

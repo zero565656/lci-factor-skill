@@ -11,10 +11,10 @@
 python -X utf8 .\lci-factor-skill\scripts\workflow.py select-flows --export '.\runs\<抽取任务ID>\export-<id>.json' --auto-inputs
 
 # 2. 按用户指定的流名或 flow_id 批量推荐，并生成三工作表 Excel（建模假设 / LCI / 背景推荐）
+# 默认 --embedding auto（已配 JINA_API_KEY 自动启用 2048 维混合检索，未配自动走关键词）
 python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
   --export '.\runs\<抽取任务ID>\export-<id>.json' `
   --flow-name 'Electricity' --flow-name 'Natural gas' `
-  --embedding keyword `
   --workbook '.\runs\<抽取任务ID>\lci-with-factors.xlsx' `
   --output '.\runs\<抽取任务ID>\workflow-recommend.json'
 
@@ -22,7 +22,6 @@ python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
 python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
   --export '.\runs\<抽取任务ID>\export-<id>.json' `
   --auto-inputs `
-  --embedding jina `
   --plan '.\runs\<抽取任务ID>\recommend-plan.json' `
   --workbook '.\runs\<抽取任务ID>\lci-with-factors.xlsx' `
   --output '.\runs\<抽取任务ID>\workflow-recommend.json'
@@ -56,7 +55,7 @@ python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
 }
 ```
 
-每条流优先通过 `pipeline_result` 接入五节点解耦推荐脚本 `background_pipeline.py finalize` 的核验结果；未提供 `pipeline_result` 时自动调用 `background.py` 规则初评。
+每条流优先通过 `pipeline_result` 接入五节点解耦推荐脚本 `background_pipeline.py finalize` 的核验结果（生成回执时务必传入对应的 `--flow-id`，且目标产品名与清单流名或 `plan.json` 中的 `product` 保持一致；导入时会校验 `flow_id`、数据库指纹与查询条件，并按当前库重新回填因子数值）；未提供 `pipeline_result` 时自动调用 `background.py` 规则初评。
 
 ## 低分联网询问与单次触发
 
@@ -68,9 +67,9 @@ python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
 
 ## 三工作表交付与部分失败处理
 
-- `建模假设` 与 `LCI` 保持与第二阶段完全一致的 9 列和 8 列格式，共用同一套文献 `ID`（`ID1`、`ID2`...）。
-- 新增第三张工作表 **`背景推荐`**，保持整洁的 13 列结构：`Title`、`Flow name`、`Process name`、`Reference product`、`Region`、`System model`、`Version`、`Score`、`Grade`、`Reason`、`IPCC 2021 GWP100`、`IPCC 2021 GWP500`、`Factor unit`（如 `kg CO₂ eq/m3`、`kg CO₂ eq/kWh`）。
-- **Excel 只写入有实际匹配结果的推荐行**：`flow_id` 追踪信息、待上游回溯状态和低分联网询问话术仅保存在 `workflow-recommend.json` 任务回执中，由智能体直接在对话中向用户说明或询问，不在 Excel 表格中写入空行或对话提示语。
+- `建模假设`（8 列）与 `LCI`（7 列）均直接面向用户阅读，不在 Excel 中展示内部 `ID` 或 `Flow ID`（相关唯一标识保留在 `export-*.json` 与 `workflow-recommend.json` 中用于内部绑定与校验）。
+- 新增第三张工作表 **`背景推荐`**，保持整洁的 12 列结构：`Title`、`Flow name`、`Pathway`（区分同名流的不同工艺/情景）、`Process name`（完整不拆分的 `活动名 | 参考产品 | Cutoff, S`）、`Region`、`Version`、`Score`、`Grade`、`Reason`、`IPCC 2021 GWP100`、`IPCC 2021 GWP500`、`Factor unit`（如 `kg CO₂ eq/m3`、`kg CO₂ eq/kWh`）。
+- **Excel 只写入有实际匹配结果的推荐行**：`flow_id`、过程文档链接、待上游回溯状态和低分联网询问话术仅保存在 `workflow-recommend.json` 任务回执中，不在 Excel 表格中写入技术 ID 列、空行或对话提示语。
 - 遇到缺全文、缺附件、单篇抽取失败或某条流无本地匹配时，任务状态记为 `partial`，保留失败原因与缺口，继续交付已成功部分的 Excel 与推荐结果。
 
 ## 跨宿主运行前提
