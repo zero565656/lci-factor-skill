@@ -3,6 +3,7 @@
 !.env.example
 __pycache__/
 /runs/
+/tests/
 /lci-factor-skill/assets/product_vectors.npz.partial/
 /01-Skill边界与技术方案.md
 /02-分阶段开发与验收计划.md
