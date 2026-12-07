@@ -52,8 +52,8 @@
 
 ```text
 请帮我从 https://github.com/zero565656/lci-factor-skill 安装 lci-factor-skill：
-1. 克隆仓库并自动检查/安装运行所需的 Python 环境与依赖包；
-2. 将 lci-factor-skill 目录（包含内置背景库资产）安装到当前宿主可用的 Agent Skills 目录；
+1. 克隆仓库并安装 requirements.txt 里的全部 Python 依赖包（openpyxl、pymupdf4llm、mineru-open-sdk、numpy）；
+2. 将 lci-factor-skill 目录（包含内置背景库资产与 requirements.txt）安装到当前宿主可用的 Agent Skills 目录；
 3. 安装完成后验证可用性并告诉我如何开始使用。
 ```
 

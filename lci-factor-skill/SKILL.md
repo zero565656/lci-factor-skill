@@ -12,6 +12,13 @@ description: 为生命周期清单（LCI）或生命周期评价（LCA）研究�
 - **背景过程与因子推荐**：用户只给产品或投入流查背景过程和因子时，直接进入「背景过程与因子推荐」，先查本地库。
 - **全流程串联**：用户希望从主题、DOI 或已有 PDF 一路做到清单 Excel 与选定流背景匹配时，依次执行「文献获取 → PDF 抽取 → 全流程批量推荐」。遇到单篇缺全文、缺附件或解析失败时，保留状态并继续交付已成功部分。
 
+## 0. 首次使用环境自检与依赖补齐
+
+本技能运行于 Python 3.11+，第三方依赖统一声明在技能目录下的 `requirements.txt`（仅 4 项：`openpyxl>=3.1,<4`、`pymupdf4llm`、`mineru-open-sdk`、`numpy`；不再依赖外部 Poppler）：
+
+- **缺包主动引导安装（不静默降级）**：首次运行 PDF 解析、双路抽取、Excel 导出或语义混合检索时，若检测到缺少对应依赖，或脚本返回 `pymupdf4llm_unavailable`、`mineru_sdk_unavailable`、缺少 `openpyxl` / `numpy` 提示，**不要在未告知用户的情况下直接降级跳过**；应简明说明所缺包及影响（如缺少 `mineru-open-sdk` 将无法启用图片表与复杂公式的 MinerU 双路核对），征得用户确认后直接执行 `pip install -r <skill目录>/requirements.txt`（或仅安装缺失包），安装完成后继续当前任务。若用户处于离线环境或明确暂不安装，再按本地单路解析或本地关键词模式继续。
+- **Jina 语义检索 Key 引导**：首次执行背景过程与因子推荐且未检测到 `JINA_API_KEY` 时，按第 3 节第 1 条主动询问用户选择「配置 Jina 语义混合检索」或「直接用本地关键词检索」。
+
 ## 1. 文献获取
 
 从 [文献采集与交接](references/literature.md) 读取入口命令和输出字段。脚本位于本技能目录的 `scripts/literature.py`。
@@ -52,7 +59,7 @@ description: 为生命周期清单（LCI）或生命周期评价（LCA）研究�
 
 **高效执行与按步软隔离原则**：单条或少量背景数据询问**直接在当前主会话执行，不要启动重型子代理**，以保证秒级响应；四套原版研究提示词分别存放在 `references/prompts/02~05-*.md`，**每到一个环节只按需读取对应的单个提示词文件**（软隔离，不一次性混读多份提示词）。
 
-1. **检查检索模式与直接解析目标**：所有检索命令默认 `--embedding auto`（已配置 `JINA_API_KEY` 且本地 2048 维向量索引校验通过时自动启用 `jina+keyword` 混合检索，未配置时自动使用本地关键词）；首次推荐且未配置 Jina 时，提供「配置 Jina」与「直接用关键词」选项，选配置时引导领取并设置本地 `JINA_API_KEY`，用 `background_vectors.py check` 同步验通 API 与本地 2048 维索引。由当前大模型**直接从用户问句解析**核心产品中英文名（去除品牌名与无关修饰词）、行业与地区，无需额外脚本或子代理。
+1. **检查检索模式与直接解析目标**：所有检索命令默认 `--embedding auto`（已配置 `JINA_API_KEY` 且本地 2048 维向量索引校验通过时自动启用 `jina+keyword` 混合检索，未配置时自动使用本地关键词）；**首次推荐且未检测到 `JINA_API_KEY` 时，主动提示并提供「配置 Jina 语义混合检索」与「直接用本地关键词」两个选项**——用户选配置时，引导前往 `https://jina.ai/embeddings/` 领取免费 Key 并写入环境变量或 `.env`（可写到当前目录或技能目录 `.env`），随后运行 `scripts/background_vectors.py check` 同步验通 API 与本地 2048 维索引；用户选关键词则直接零配置继续。由当前大模型**直接从用户问句解析**核心产品中英文名（去除品牌名与无关修饰词）、行业与地区，无需额外脚本或子代理。
 2. **产品召回 → 产品精筛（[02-filter-flow.md](references/prompts/02-filter-flow.md)）**：直接运行 `scripts/background_pipeline.py recall-products` 完成 LCA 词典标准化与双路 RRF（语义 0.7 / 关键词 0.3，Top 20）召回；随后读取 `02-filter-flow.md` 按其规则从 Top 20 中筛出最多 3 个最匹配 `reference_product`。
 3. **过程展开 → 过程精筛（[03-filter-process.md](references/prompts/03-filter-process.md)）**：直接运行 `scripts/background_pipeline.py list-processes --product-name ... --geography ...` 展开轻量 `{process_name, geography}` 列表（过程名保持完整的 `活动名 | 参考产品 | Cutoff, S` 不拆分，优先排序目标地区与 `market for` 过程后上限 500 条）；随后读取 `03-filter-process.md` 按 `market for` 优先、同过程只取最佳地区等规则筛出最多 3 个不同过程。
 4. **详情回填 → 三维 LCA 评分（[04-score.md](references/prompts/04-score.md)）**：直接运行 `scripts/background_pipeline.py fetch-details --pick "完整过程名|地区"`（如 `"clinker production | clinker | Cutoff, S|RoW"`）回填所选过程的完整 `description` 与 `technology`（**刻意屏蔽 GWP 数值**）；随后读取 `04-score.md` 严格按原料等效+工艺等效（60/40/20/0）、五档地理（30/20/15/8/0）、五档时间（10/8/5/2/0）打分。

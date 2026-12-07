@@ -2,7 +2,7 @@
 
 ## 环境与依赖
 
-使用 Python 3.11 或以上。通过 `pip install 'openpyxl>=3.1,<4' pymupdf4llm mineru-open-sdk` 安装 Excel 导出、本地 PDF 解析与 MinerU 客户端（**不再依赖外部 Poppler**）。MinerU Flash 免 Token，单份上限为 10 MB 和 20 页；脚本会在本地前置预检，超限时直接返回 `mineru_flash_limit_exceeded` 而不做无意义上传。[官方 SDK](https://github.com/opendatalab/MinerU-Ecosystem/tree/main/sdk/python) · [接口文档](https://mineru.net/doc/docs/index_en/)
+使用 Python 3.11 或以上。通过 `pip install -r lci-factor-skill/requirements.txt`（或 `pip install 'openpyxl>=3.1,<4' pymupdf4llm mineru-open-sdk numpy`）一次装齐 Excel 导出、本地 PDF 解析、MinerU 客户端与可选向量检索依赖（**不再依赖外部 Poppler**）。MinerU Flash 免 Token，单份上限为 10 MB 和 20 页；脚本会在本地前置预检，超限时直接返回 `mineru_flash_limit_exceeded` 而不做无意义上传。[官方 SDK](https://github.com/opendatalab/MinerU-Ecosystem/tree/main/sdk/python) · [接口文档](https://mineru.net/doc/docs/index_en/)
 
 ## 场景 A：常规 PDF 双路并行解析（纯 PyMuPDF4LLM + MinerU）
 
