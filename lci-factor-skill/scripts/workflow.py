@@ -13,6 +13,7 @@ from background import (ASSETS, LOW_SCORE_THRESHOLD, WEB_SEARCH_PROMPT, _model, 
                         _unit, normalized, recommend)
 from background_pipeline import _load_factors, _resolve_process_row
 from background_store import open_database
+from extraction_evidence import quantity
 from extraction_workbook import write_workbook
 
 
@@ -255,10 +256,9 @@ def _restore_workbook_flows(flows: list[dict]) -> list[dict]:
         if item.get('amount') is None and item.get('quantity_type') == 'number':
             raw_amount = str(item.get('raw_amount') or '').strip()
             if raw_amount:
-                try:
-                    item['amount'] = Decimal(raw_amount)
-                except InvalidOperation:
-                    pass
+                number, kind = quantity(raw_amount)
+                if kind == 'number' and number is not None:
+                    item['amount'] = number
         restored.append(item)
     return restored
 

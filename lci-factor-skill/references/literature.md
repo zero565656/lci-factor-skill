@@ -2,7 +2,7 @@
 
 ## 运行
 
-在开发目录中运行以下命令。Python 3.10 或以上即可进行题录检索。验证 PDF 需要 PATH 中的 Poppler `pdftotext`。脚本会记录无法验证 PDF 的原因。
+在开发目录中运行以下命令。Python 3.10 或以上即可进行题录检索。验证 PDF 优先使用 `pymupdf`（未安装时退回 PATH 中的 Poppler `pdftotext`）。脚本会记录无法验证 PDF 的原因。
 
 ```powershell
 python -X utf8 .\lci-factor-skill\scripts\literature.py --topic 'recycled steel' --process 'electric arc furnace' --region 'China' --from-year 2020 --limit 5

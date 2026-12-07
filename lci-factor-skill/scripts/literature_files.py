@@ -256,10 +256,10 @@ def _prove_identity(title: str | None, doi: str | None, actual_title: str, expli
     raise AcquisitionError("identity_unverified", "could_not_match_document_doi_or_title")
 
 
-def _pdf_text(path: Path) -> str:
+def _pdftotext_first_page(path: Path) -> str:
     pdftotext = shutil.which("pdftotext")
     if not pdftotext:
-        raise AcquisitionError("dependency_missing", "poppler_pdftotext_unavailable")
+        raise AcquisitionError("dependency_missing", "pdf_reader_unavailable")
     try:
         result = subprocess.run([pdftotext, "-f", "1", "-l", "1", "-enc", "UTF-8", str(path), "-"],
                                 capture_output=True, timeout=TIMEOUT_SECONDS, check=False)
@@ -270,7 +270,7 @@ def _pdf_text(path: Path) -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
-def _pdf_metadata(path: Path) -> str:
+def _pdfinfo_metadata(path: Path) -> str:
     pdfinfo = shutil.which("pdfinfo")
     if not pdfinfo:
         return ""
@@ -280,6 +280,68 @@ def _pdf_metadata(path: Path) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
+
+
+def _pdf_text(path: Path) -> str:
+    try:
+        import pymupdf
+    except ImportError:
+        return _pdftotext_first_page(path)
+    try:
+        data = path.read_bytes()
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
+                raise AcquisitionError("invalid_file", "pdf_cannot_open_first_page")
+            return document[0].get_text()
+    except AcquisitionError:
+        raise
+    except (RuntimeError, ValueError, OSError):
+        raise AcquisitionError("invalid_file", "pdf_cannot_open_first_page") from None
+
+
+def _pdf_metadata(path: Path) -> str:
+    try:
+        import pymupdf
+    except ImportError:
+        return _pdfinfo_metadata(path)
+    try:
+        data = path.read_bytes()
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
+                return ""
+            meta = document.metadata or {}
+            lines = []
+            if meta.get("title"):
+                lines.append(f"Title: {meta['title']}")
+            if meta.get("subject"):
+                lines.append(f"Subject: {meta['subject']}")
+            if meta.get("keywords"):
+                lines.append(f"Keywords: {meta['keywords']}")
+            return "\n".join(lines)
+    except (RuntimeError, ValueError, OSError):
+        return ""
+
+
+def _pdf_scan_text(path: Path, first_page: str) -> str:
+    """Scan first few and last pages with pymupdf to detect Supporting Information mentions."""
+    try:
+        import pymupdf
+    except ImportError:
+        return first_page
+    try:
+        data = path.read_bytes()
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
+                return first_page
+            total = document.page_count
+            if total <= 20:
+                indices = list(range(total))
+            else:
+                indices = sorted(set(range(min(8, total))) | set(range(max(0, total - 4), total)))
+            parts = [first_page if idx == 0 else document[idx].get_text() for idx in indices]
+            return "\n".join(parts)
+    except (RuntimeError, ValueError, OSError):
+        return first_page
 
 
 def _clean_doi(value: str) -> str:
@@ -304,7 +366,8 @@ def _validate_pdf(path: Path, title: str | None, doi: str | None) -> tuple[str, 
         }
         match = re.search(r"(?im)^Title:\s*(.+)$", metadata)
         identity, reason = _prove_identity(title, doi, match[1] if match else "", explicit_dois)
-    return identity, reason, bool(SUPPLEMENT.search(text))
+    scan_text = _pdf_scan_text(path, text)
+    return identity, reason, bool(SUPPLEMENT.search(scan_text))
 
 
 def _validate_spreadsheet(path: Path, file_format: str) -> None:

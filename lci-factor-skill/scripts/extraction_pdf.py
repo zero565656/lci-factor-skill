@@ -1,11 +1,8 @@
-"""Build physically page-scoped evidence from a registered PDF."""
+"""Build physically page-scoped evidence from a registered PDF using PyMuPDF4LLM."""
 
 from collections import Counter
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 
 
 STATUSES = {'ok', 'empty', 'image_only', 'needs_review'}
@@ -14,39 +11,24 @@ DEFAULT_REASONS = {
     'image_only': 'image_page_needs_visual_review',
     'needs_review': 'page_requires_review',
 }
-TEXT_TIMEOUT = 90
 PRINTED_PAGE_NUMBER = re.compile(r'(?:page\s+)?\d+(?:\s+of\s+\d+)?', re.IGNORECASE)
 PRINTED_PAGE_LABEL = re.compile(r'page\s+(\d+)(?:\s+of\s+\d+)?', re.IGNORECASE)
+WATERMARK_LINE = re.compile(
+    r'downloaded\s+(?:from|via)\s+https?://|'
+    r'see\s+the\s+terms\s+and\s+conditions|'
+    r'wiley\s+online\s+library\s+for\s+rules\s+of\s+use|'
+    r'oa\s+articles\s+are\s+governed\s+by|'
+    r'applicable\s+creative\s+commons\s+license',
+    re.IGNORECASE,
+)
+TABLE_RULE_LINE = re.compile(r'^[\s|:\-–—]+$')
 
 
 class ParseError(Exception):
     """A parser could not produce a reliable page representation."""
 
 
-def _tool(name, *arguments):
-    executable = shutil.which(name)
-    if not executable:
-        raise ParseError(f'{name}_unavailable')
-    try:
-        result = subprocess.run([executable, *map(str, arguments)], capture_output=True,
-                                timeout=TEXT_TIMEOUT, check=False,
-                                env=dict(os.environ, LC_ALL='C'))
-    except subprocess.TimeoutExpired:
-        raise ParseError(f'{name}_timeout') from None
-    except OSError:
-        raise ParseError(f'{name}_unavailable') from None
-    if result.returncode:
-        raise ParseError(f'{name}_could_not_read_pdf')
-    return result.stdout.decode('utf-8', errors='replace')
-
-
 def _page_count(path):
-    try:
-        match = re.search(r'^Pages:\s*(\d+)', _tool('pdfinfo', path), re.MULTILINE)
-        if match and int(match[1]) > 0:
-            return int(match[1])
-    except ParseError:
-        pass
     try:
         import pymupdf
 
@@ -58,73 +40,105 @@ def _page_count(path):
     return None
 
 
-def _page(page, text='', *, page_label=None, status='ok', reason=None, has_images=None):
-    return {'page': page, 'page_label': page_label, 'text': text, 'status': status,
-            'reason': reason or DEFAULT_REASONS.get(status), 'has_images': has_images}
+def _page(page, text='', *, page_label=None, status='ok', reason=None, has_images=None,
+          has_replacement_chars=False):
+    record = {
+        'page': page,
+        'page_label': page_label,
+        'text': text,
+        'status': status,
+        'reason': reason or DEFAULT_REASONS.get(status),
+        'has_images': has_images,
+    }
+    if has_replacement_chars:
+        record['has_replacement_chars'] = True
+    return record
 
 
-def _page_status(text, has_images):
-    body = text.strip()
-    if not body or (has_images and PRINTED_PAGE_NUMBER.fullmatch(body)):
-        return 'image_only' if has_images else 'empty'
-    if '\ufffd' in body or re.search(r'\(cid:\d+\)', body):
-        return 'needs_review'
-    return 'ok'
+def _clean_line(line):
+    text = re.sub(r'<br\s*/?>', ' ', line, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:u|b|i|em|strong|sup|sub|span)[^>]*>', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'[#*_>|`]+', ' ', text)
+    text = ' '.join(text.casefold().split())
+    if not text or TABLE_RULE_LINE.fullmatch(text):
+        return ''
+    return text
 
 
-def _lines(text):
-    return [' '.join(line.casefold().split()) for line in text.splitlines() if line.strip()]
+def _clean_lines(text):
+    return [cleaned for line in text.splitlines() if (cleaned := _clean_line(line))]
 
 
 def _running_lines(texts):
     occurrences = Counter()
     for text in texts:
-        lines = _lines(text)
+        lines = _clean_lines(text)
         occurrences.update(set(lines[:3] + lines[-3:]))
     return {line for line, count in occurrences.items() if count >= 3}
 
 
+def _is_noise_line(line, running_lines):
+    return bool(line in running_lines or PRINTED_PAGE_NUMBER.fullmatch(line)
+                or WATERMARK_LINE.search(line))
+
+
 def _printed_label(text):
-    lines = _lines(text)
+    lines = _clean_lines(text)
     labels = {match[1] for line in lines[:3] + lines[-3:]
               if (match := PRINTED_PAGE_LABEL.fullmatch(line))}
     return labels.pop() if len(labels) == 1 else None
 
 
-def _classify_page(text, has_images, running_lines):
-    status = _page_status(text, has_images)
-    if status == 'ok' and has_images:
-        lines = _lines(text)
-        if len(lines) <= 5 and all(line in running_lines or PRINTED_PAGE_NUMBER.fullmatch(line)
-                                   for line in lines):
-            return 'needs_review', 'image_content_with_only_running_text'
-    return status, None
+def _replacement_stats(text):
+    non_ws = re.sub(r'\s+', '', text)
+    cid_matches = re.findall(r'\(cid:\d+\)', non_ws)
+    fffd_count = non_ws.count('\ufffd')
+    has_repl = bool(fffd_count or cid_matches)
+    if not non_ws:
+        return has_repl, False
+    corrupted_chars = fffd_count + sum(len(match) for match in cid_matches)
+    return has_repl, (corrupted_chars / len(non_ws)) >= 0.30
 
 
-def _image_pages(path):
-    try:
-        listing = _tool('pdfimages', '-list', path)
-    except ParseError:
-        return None
-    return {int(match) for match in re.findall(r'^\s*(\d+)\s+\d+\s+image\s+', listing, re.MULTILINE)}
+def _page_status(text, has_images):
+    body = text.strip()
+    cleaned = _clean_lines(body)
+    if not body or not cleaned or (has_images and len(cleaned) == 1
+                                   and PRINTED_PAGE_NUMBER.fullmatch(cleaned[0])):
+        return 'image_only' if has_images else 'empty'
+    _, garbled = _replacement_stats(body)
+    if garbled:
+        return 'needs_review'
+    return 'ok'
 
 
-def _poppler_pages(path, page_count):
-    chunks = _tool('pdftotext', '-layout', '-enc', 'UTF-8', path, '-').split('\f')
-    if chunks and not chunks[-1]:
-        chunks.pop()
-    if not chunks or (page_count is not None and len(chunks) != page_count):
-        raise ParseError('poppler_physical_page_count_mismatch')
-    image_pages = _image_pages(path)
-    running_lines = _running_lines(chunks)
-    pages = []
-    for number, chunk in enumerate(chunks, 1):
-        text = chunk.strip('\r\n')
-        has_images = number in image_pages if image_pages is not None else None
-        status, reason = _classify_page(text, has_images, running_lines)
-        pages.append(_page(number, text, page_label=_printed_label(text), status=status,
-                           reason=reason, has_images=has_images))
-    return pages
+def _classify_pymupdf_page(md_text, src_text, has_images, running_lines):
+    has_repl_md, garbled_md = _replacement_stats(md_text)
+    md_lines = _clean_lines(md_text)
+    src_lines = _clean_lines(src_text)
+
+    if not md_lines and not src_lines:
+        return ('image_only' if has_images else 'empty'), None, has_repl_md
+    if has_images and len(md_lines) <= 1 and len(src_lines) <= 1:
+        only_line = (md_lines or src_lines)[0]
+        if PRINTED_PAGE_NUMBER.fullmatch(only_line):
+            return 'image_only', None, has_repl_md
+    if not md_lines:
+        if has_images:
+            return 'needs_review', 'pymupdf4llm_text_loss_on_image_page', has_repl_md
+        return 'empty', None, has_repl_md
+    if garbled_md:
+        return 'needs_review', 'garbled_replacement_chars', True
+    if has_images:
+        md_eff = [line for line in md_lines if not _is_noise_line(line, running_lines)]
+        src_eff = [line for line in src_lines if not _is_noise_line(line, running_lines)]
+        md_chars = sum(len(line) for line in md_eff)
+        src_chars = sum(len(line) for line in src_eff)
+        if src_chars > 0 and md_chars < 150 and md_chars < 0.30 * src_chars:
+            return 'needs_review', 'pymupdf4llm_text_loss_on_image_page', has_repl_md
+        if md_chars < 80 or (len(md_eff) <= 2 and md_chars < 160):
+            return 'needs_review', 'image_content_with_only_running_text', has_repl_md
+    return 'ok', None, has_repl_md
 
 
 def _pymupdf_pages(path, *, pages=None):
@@ -145,6 +159,8 @@ def _pymupdf_pages(path, *, pages=None):
                 raise ParseError('pymupdf4llm_physical_page_count_mismatch')
             source_text = [source.get_text() for source in document]
             running_lines = _running_lines(source_text)
+            if len(chunks) >= 3:
+                running_lines |= _running_lines([chunk.get('text', '') for chunk in chunks])
             parsed = []
             for number, chunk in zip(numbers, chunks):
                 metadata = chunk.get('metadata', {})
@@ -153,14 +169,18 @@ def _pymupdf_pages(path, *, pages=None):
                 source = document[number - 1]
                 has_images = bool(source.get_image_info())
                 text = chunk['text'].strip('\r\n')
-                status, reason = _classify_page(source_text[number - 1], has_images, running_lines)
-                if status == 'ok':
-                    status = _page_status(text, has_images)
+                status, reason, has_repl = _classify_pymupdf_page(
+                    text, source_text[number - 1], has_images, running_lines,
+                )
                 if status in {'empty', 'image_only'}:
                     text = ''
                 label = source.get_label() or _printed_label(source_text[number - 1])
-                parsed.append(_page(number, text, page_label=label,
-                                    status=status, reason=reason, has_images=has_images))
+                parsed.append(_page(
+                    number, text, page_label=label, status=status, reason=reason,
+                    has_images=has_images, has_replacement_chars=has_repl,
+                ))
+    except ParseError:
+        raise
     except (ValueError, TypeError, AttributeError, IndexError, KeyError, RuntimeError, OSError):
         raise ParseError('pymupdf4llm_could_not_read_pdf') from None
     return parsed
@@ -222,61 +242,57 @@ def _result(name, pages, issues, fallback_pages=None):
 
 
 def parse_pdf(path: Path, *, backend: str = 'auto', host_pages: list[dict] | None = None) -> dict:
-    """Use native page captures, Poppler host text, or local PyMuPDF4LLM without OCR."""
-    if backend not in {'auto', 'host', 'pymupdf4llm'}:
-        raise ValueError('PDF parser must be auto, host, or pymupdf4llm')
+    """Parse a PDF locally via PyMuPDF4LLM (no OCR, no Poppler), or merge explicit host_pages."""
+    if backend not in {'auto', 'host', 'pymupdf4llm', 'pymupdf-first'}:
+        raise ValueError('PDF parser must be auto, host, pymupdf4llm, or pymupdf-first')
     path = Path(path).resolve()
     try:
         with path.open('rb') as source:
             if b'%PDF-' not in source.read(1024):
                 raise ParseError('invalid_pdf_signature')
     except OSError:
-        return _result(backend, [], [{'page': None, 'reason': 'pdf_file_unavailable'}])
+        return _result('pymupdf4llm', [], [{'page': None, 'reason': 'pdf_file_unavailable'}])
     except ParseError as error:
-        return _result(backend, [], [{'page': None, 'reason': str(error)}])
+        return _result('pymupdf4llm', [], [{'page': None, 'reason': str(error)}])
 
-    if backend == 'pymupdf4llm':
+    if host_pages is None or backend in {'pymupdf4llm', 'pymupdf-first'}:
         try:
-            return _result(backend, _pymupdf_pages(path), [])
+            return _result('pymupdf4llm', _pymupdf_pages(path), [])
         except ParseError as error:
-            return _result(backend, [], [{'page': None, 'reason': str(error)}])
+            return _result('pymupdf4llm', [], [{'page': None, 'reason': str(error)}])
 
-    name = 'host' if host_pages is not None else 'poppler'
     issues = []
     count = _page_count(path)
     try:
-        if host_pages is not None:
-            pages, issues = _host_capture(host_pages, count)
-        else:
-            pages = _poppler_pages(path, count)
+        pages, issues = _host_capture(host_pages, count)
     except ParseError as error:
         pages = []
         issues.append({'page': None, 'reason': str(error)})
 
     pending = [page['page'] for page in pages if page['status'] != 'ok']
     if backend == 'host' or (pages and not pending):
-        return _result(name, pages, issues)
+        return _result('host', pages, issues)
     try:
         replacement = _pymupdf_pages(path, pages=pending if pages else None)
     except ParseError as error:
-        return _result(name, pages, [*issues, {'page': None, 'reason': str(error)}])
+        return _result('host', pages, [*issues, {'page': None, 'reason': str(error)}])
     if not pages:
         return _result('pymupdf4llm', replacement, [], [page['page'] for page in replacement])
 
     candidates = {page['page']: page for page in replacement}
     recovered = []
     for index, original in enumerate(pages):
-        original['backend'] = name
+        original['backend'] = 'host'
         candidate = candidates.get(original['page'])
         if not candidate:
             continue
         better_text = candidate['status'] == 'ok' and candidate['text'].strip() != original['text'].strip()
         confirmed_image = original['status'] == 'empty' and candidate['status'] == 'image_only'
         missing_capture = original['reason'] in {'host_page_missing', 'duplicate_host_page',
-                                                'invalid_host_page_text'}
+                                                 'invalid_host_page_text'}
         if better_text or confirmed_image or missing_capture:
             candidate['backend'] = 'pymupdf4llm'
             candidate['page_label'] = candidate.get('page_label') or original.get('page_label')
             pages[index] = candidate
             recovered.append(original['page'])
-    return _result(f'{name}+pymupdf4llm' if recovered else name, pages, issues, recovered)
+    return _result('host+pymupdf4llm' if recovered else 'host', pages, issues, recovered)
