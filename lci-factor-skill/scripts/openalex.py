@@ -7,19 +7,22 @@ from time import sleep
 import unicodedata
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from literature_files import http_open as urlopen
 
 
 BASE_URL = "https://api.openalex.org"
 FIELDS = ",".join((
     "id", "doi", "title", "publication_year", "type", "abstract_inverted_index",
-    "open_access", "primary_location", "best_oa_location", "locations",
+    "authorships", "language", "open_access", "primary_location", "best_oa_location", "locations",
 ))
 MAX_RESPONSE_BYTES = 12 * 1024 * 1024
 MAX_BASIC_RESULTS = 10_000
 LCI_PATTERN = re.compile(
     r"\blife[ -]cycle inventor(?:y|ies)\b|\bLCI (?:data|table|dataset)s?\b"
-    r"|\bmaterial and energy (?:inputs|balances)\b|生命周期清单|物料和能源投入", re.I,
+    r"|\bmaterial inventor(?:y|ies)\b|\b(?:material and energy|energy and mass) (?:inputs|balances)\b"
+    r"|生命周期清单|物料和能源投入|物质和能量平衡", re.I,
 )
 SUPPLEMENT_PATTERN = re.compile(
     r"\bsupplement(?:ary|al) (?:information|materials?|data|tables?)\b"
@@ -28,7 +31,8 @@ SUPPLEMENT_PATTERN = re.compile(
 REVIEW_PATTERN = re.compile(r"\breview\b|\bmeta[ -]analysis\b|文献综述|系统综述", re.I)
 IMPACT_PATTERN = re.compile(
     r"\blife[ -]cycle impact assessment\b|\bcarbon footprint\b|\bglobal warming potential\b"
-    r"|生命周期影响评价|碳足迹", re.I,
+    r"|\bGWP(?:\s*-?\s*\d{2,3})?\b|\bCO\s*[2₂][- ]?eq\b"
+    r"|生命周期影响评价|碳足迹|全球变暖潜[势值]|温室气体排放", re.I,
 )
 
 
@@ -156,6 +160,12 @@ def _document(work: dict, query: str | None = None) -> dict:
         "title": title or None,
         "doi": doi,
         "year": work.get("publication_year"),
+        "language": work.get("language"),
+        "type": work.get("type"),
+        "journal": (primary.get("source") or {}).get("display_name"),
+        "authors": [name for authorship in (work.get("authorships") or [])
+                    if (name := (authorship.get("author") or {}).get("display_name")
+                        or authorship.get("raw_author_name"))],
         "landing_url": primary.get("landing_page_url") or (_doi_url(doi) if doi else None)
         or next(iter(landings), None) or work.get("id"),
         "metadata_source": "openalex",
@@ -165,6 +175,7 @@ def _document(work: dict, query: str | None = None) -> dict:
         "open_landing_urls": landings,
         "open_access": access.get("oa_status"),
         "is_open_access": access.get("is_oa"),
+        "is_elsevier": bool(doi and doi.startswith("10.1016/")),
         "metadata_status": "found",
         "metadata_reason": None,
         "queries": [query] if query else [],

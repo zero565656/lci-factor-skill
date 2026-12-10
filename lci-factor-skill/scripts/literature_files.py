@@ -1,8 +1,11 @@
 """Acquire and validate article files before publishing them to a task directory."""
 
+import base64
 import csv
+from fnmatch import fnmatch
 import hashlib
 import http.client
+from http.cookiejar import CookieJar
 from html import unescape
 from html.parser import HTMLParser
 import ipaddress
@@ -12,14 +15,32 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, getproxies, proxy_bypass
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.request import (
+    HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request,
+    _parse_proxy, build_opener, getproxies, proxy_bypass as _stdlib_proxy_bypass,
+    proxy_bypass_environment,
+)
 from xml.etree import ElementTree
 import zipfile
+
+
+SKILL_DIR = Path(__file__).resolve().parents[1]
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+SENSITIVE_QUERY_EXACT = frozenset({
+    "token", "access_token", "auth", "auth_token", "apikey", "api_key", "key",
+    "secret", "sig", "signature", "sign", "ticket", "session", "sessionid",
+    "jsessionid", "sid", "phpsessid", "cookie", "passwd", "password", "pwd",
+    "jwt", "bearer", "code", "error", "expires", "expiry", "insttoken",
+    "elstoken", "awsaccesskeyid", "fbclid", "gclid",
+})
+SENSITIVE_QUERY_PREFIXES = ("utm_", "x-amz-", "x-goog-")
+SENSITIVE_QUERY_SUBSTRINGS = ("token", "secret", "apikey", "api_key", "signature", "passwd", "password", "credential")
 
 
 MAX_FILE_BYTES = 80 * 1024 * 1024
@@ -34,11 +55,14 @@ SOURCE_MIME = {
     "application/xhtml+xml": "html",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/zip": "zip",
+    "application/x-caj": "caj",
     "text/csv": "csv",
     "text/tab-separated-values": "tsv",
 }
 DOI_LINE = re.compile(
-    r"(?im)^\s*(?:(?:doi\s*:\s*)|(?:https?://)?(?:dx\.)?doi\.org/)?"
+    r"(?im)^\s*(?:(?:doi\s*[:：]\s*)|(?:https?://)?(?:dx\.)?doi\.org/)?"
     r"(10\.\d{4,9}/[^\s<>]+)"
 )
 SUPPLEMENT = re.compile(
@@ -59,19 +83,128 @@ def elsevier_url(doi: str) -> str:
     return f"https://{ELSEVIER_HOST}/content/article/doi/{quote(doi, safe='/')}?view=FULL"
 
 
+def load_env_setting(name: str, default: str | None = None, *, dotenv_paths: list[Path] | None = None) -> str | None:
+    """Read a setting with precedence: os.environ > cwd/.env > skill/.env > project/.env."""
+    if name in os.environ:
+        value = os.environ[name].strip()
+        return value if value else default
+    if dotenv_paths is None:
+        candidates = [PROJECT_DIR / ".env", SKILL_DIR / ".env", Path.cwd() / ".env"]
+        dotenv_paths, seen = [], set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                resolved = candidate
+            if resolved not in seen:
+                seen.add(resolved)
+                dotenv_paths.append(candidate)
+    resolved_value = None
+    for candidate in dotenv_paths:
+        try:
+            lines = Path(candidate).read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, _, raw = stripped.partition("=")
+            if key.strip() != name:
+                continue
+            val = raw.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            resolved_value = val.strip()
+    return resolved_value if resolved_value else default
+
+
+def proxy_bypass(host: str) -> bool:
+    """Check proxy bypass locally without Windows blocking reverse-DNS (socket.getfqdn)."""
+    if any(key.lower() == "no_proxy" for key in os.environ):
+        return proxy_bypass_environment(host)
+    if sys.platform != "win32":
+        return _stdlib_proxy_bypass(host)
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as settings:
+            proxy_enable = winreg.QueryValueEx(settings, "ProxyEnable")[0]
+            proxy_override = str(winreg.QueryValueEx(settings, "ProxyOverride")[0])
+    except OSError:
+        return False
+    if not proxy_enable or not proxy_override:
+        return False
+    host_only = (urlsplit(f"http://{host}").hostname or host).casefold()
+    for entry in proxy_override.split(";"):
+        pattern = entry.strip().casefold()
+        if not pattern:
+            continue
+        if pattern == "<local>":
+            if "." not in host_only:
+                return True
+        elif fnmatch(host_only, pattern):
+            return True
+    return False
+
+
+class _FastProxyHandler(ProxyHandler):
+    """ProxyHandler subclass that uses fast local proxy_bypass instead of blocking getfqdn."""
+
+    def proxy_open(self, req, proxy, type):
+        orig_type = req.type
+        proxy_type, user, password, hostport = _parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        if req.host and proxy_bypass(req.host):
+            return None
+        if user and password:
+            creds = base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode("ascii")
+            req.add_header("Proxy-authorization", f"Basic {creds}")
+        hostport = unquote(hostport)
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
+def http_open(request: Request, *, timeout: float = TIMEOUT_SECONDS):
+    """Open an HTTP(S) request using fast proxy handling (no Windows getfqdn stall)."""
+    return build_opener(_FastProxyHandler()).open(request, timeout=timeout)
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    key = name.strip().casefold()
+    if key in SENSITIVE_QUERY_EXACT:
+        return True
+    if any(key.startswith(prefix) for prefix in SENSITIVE_QUERY_PREFIXES):
+        return True
+    return any(part in key for part in SENSITIVE_QUERY_SUBSTRINGS)
+
+
 def safe_source_url(url: str) -> str:
-    """Keep public provenance while discarding signed URL credentials and fragments."""
+    """Keep public provenance and article query IDs while stripping secrets, tokens and fragments."""
     try:
         parsed = urlsplit(url)
     except ValueError:
         return ""
-    allowed_values = {"download": {"0", "1", "true", "false"}, "view": {"FULL"}}
     public_query = [
-        (name, value) for name, value in parse_qsl(parsed.query)
-        if value in allowed_values.get(name, set())
+        (name, value) for name, value in parse_qsl(parsed.query, keep_blank_values=False)
+        if not _is_sensitive_query_param(name) and len(value) <= 240
     ]
     return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path,
                       urlencode(public_query), ""))
+
+
+def request_url(url: str) -> str:
+    """Encode non-ASCII article paths without changing existing escapes or query structure."""
+    parsed = urlsplit(url)
+    path = quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parsed.query, safe="/%?:@!$&'()*+,;=-._~[]")
+    netloc = parsed.netloc if parsed.netloc.isascii() else parsed.netloc.encode('idna').decode('ascii')
+    return urlunsplit((parsed.scheme, netloc, path, query, ""))
 
 
 def _check_public_url(url: str):
@@ -130,7 +263,7 @@ def fetch_file(url: str, destination: Path, *, title: str | None = None,
                expected_format: str | None = None) -> dict:
     """Fetch a public URL or authenticate specifically to Elsevier Article Retrieval."""
     parsed = _check_public_url(url)
-    request = Request(url, headers={"User-Agent": "lci-factor-skill/0.1", "Accept": accept or "*/*"})
+    request = Request(request_url(url), headers={"User-Agent": "lci-factor-skill/0.1", "Accept": accept or "*/*"})
     if elsevier_key:
         if (parsed.scheme != "https" or parsed.hostname != ELSEVIER_HOST
                 or parsed.port not in (443, None) or not parsed.path.startswith("/content/article/")):
@@ -140,7 +273,9 @@ def fetch_file(url: str, destination: Path, *, title: str | None = None,
             request.add_unredirected_header("X-ELS-Insttoken", elsevier_token)
     deadline = time.monotonic() + TIMEOUT_SECONDS * 3
     try:
-        with build_opener(_PublicRedirectHandler()).open(request, timeout=TIMEOUT_SECONDS) as response:
+        with build_opener(
+            _FastProxyHandler(), HTTPCookieProcessor(CookieJar()), _PublicRedirectHandler(),
+        ).open(request, timeout=TIMEOUT_SECONDS) as response:
             final_url = response.geturl()
             size = response.headers.get("Content-Length", "")
             declared_size = int(size) if len(size) <= 16 and size.isascii() and size.isdecimal() else None
@@ -219,8 +354,13 @@ def _detect_format(path: Path, suffix: str, expected_format: str | None, content
     indicated = expected_format or advertised or suffix_format
     if start.startswith(b"%PDF-") and advertised in (None, "pdf"):
         return "pdf"
-    if start.startswith(b"PK\x03\x04") and indicated == "xlsx":
-        return "xlsx"
+    if start.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        if expected_format in ("xlsx", "docx", "zip") or suffix_format in ("xlsx", "docx", "zip"):
+            return expected_format or suffix_format
+        if advertised in ("xlsx", "docx", "zip"):
+            return advertised
+    if start.startswith((b"CAJ\x00", b"HN\x00")) and indicated == "caj":
+        return "caj"
     if start.startswith(bytes.fromhex("D0CF11E0A1B11AE1")) and indicated == "xls":
         return "xls"
     text_start = start.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
@@ -250,7 +390,8 @@ def _prove_identity(title: str | None, doi: str | None, actual_title: str, expli
     if title:
         normalized_title = _normal_title(title)
         same_title = normalized_title and normalized_title == _normal_title(actual_title)
-        first_page_match = len(normalized_title) >= 16 and normalized_title in _normal_title(page_text)
+        minimum = 8 if re.search(r"[\u3400-\u9fff]", normalized_title) else 16
+        first_page_match = len(normalized_title) >= minimum and normalized_title in _normal_title(page_text)
         if same_title or first_page_match:
             return "verified", "title_matches"
     raise AcquisitionError("identity_unverified", "could_not_match_document_doi_or_title")
@@ -282,21 +423,25 @@ def _pdfinfo_metadata(path: Path) -> str:
     return result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
 
 
-def _pdf_text(path: Path) -> str:
+def _pdf_initial_pages(path: Path, max_pages: int = 3) -> list[str]:
     try:
         import pymupdf
     except ImportError:
-        return _pdftotext_first_page(path)
+        return [_pdftotext_first_page(path)]
     try:
         data = path.read_bytes()
         with pymupdf.open(stream=data, filetype="pdf") as document:
             if not document.is_pdf or document.needs_pass or document.page_count < 1:
                 raise AcquisitionError("invalid_file", "pdf_cannot_open_first_page")
-            return document[0].get_text()
+            return [document[idx].get_text() for idx in range(min(max_pages, document.page_count))]
     except AcquisitionError:
         raise
     except (RuntimeError, ValueError, OSError):
         raise AcquisitionError("invalid_file", "pdf_cannot_open_first_page") from None
+
+
+def _pdf_text(path: Path) -> str:
+    return _pdf_initial_pages(path, max_pages=1)[0]
 
 
 def _pdf_metadata(path: Path) -> str:
@@ -349,7 +494,8 @@ def _clean_doi(value: str) -> str:
 
 
 def _validate_pdf(path: Path, title: str | None, doi: str | None) -> tuple[str, str | None, bool]:
-    text = _pdf_text(path)
+    initial_pages = _pdf_initial_pages(path, max_pages=3)
+    text = initial_pages[0]
     # The title block precedes the article body, where third-party DOIs may be cited.
     masthead = re.split(r"(?im)^\s*(?:abstract\b|introduction\b|references\b|摘要)", text, maxsplit=1)[0]
     dois = {_clean_doi(match) for match in DOI_LINE.findall(masthead[:8000])}
@@ -358,14 +504,23 @@ def _validate_pdf(path: Path, title: str | None, doi: str | None) -> tuple[str, 
     except AcquisitionError as exc:
         if exc.status != "identity_unverified":
             raise
-        metadata = _pdf_metadata(path)
-        explicit_dois = {
-            _clean_doi(match) for match in re.findall(
-                r"(?im)^\s*(?:subject|keywords)\s*:\s*(?:(?:doi\s*:\s*)|(?:https?://)?(?:dx\.)?doi\.org/)?"
-                r"(10\.\d{4,9}/[^\s<>]+)", metadata)
-        }
-        match = re.search(r"(?im)^Title:\s*(.+)$", metadata)
-        identity, reason = _prove_identity(title, doi, match[1] if match else "", explicit_dois)
+        if len(initial_pages) > 1 and title:
+            later_text = "\n".join(initial_pages[1:])[:12000]
+            try:
+                identity, reason = _prove_identity(title, None, "", set(), later_text)
+            except AcquisitionError:
+                identity = None
+        else:
+            identity = None
+        if identity is None:
+            metadata = _pdf_metadata(path)
+            explicit_dois = {
+                _clean_doi(match) for match in re.findall(
+                    r"(?im)^\s*(?:subject|keywords)\s*:\s*(?:(?:doi\s*:\s*)|(?:https?://)?(?:dx\.)?doi\.org/)?"
+                    r"(10\.\d{4,9}/[^\s<>]+)", metadata)
+            }
+            match = re.search(r"(?im)^Title:\s*(.+)$", metadata)
+            identity, reason = _prove_identity(title, doi, match[1] if match else "", explicit_dois)
     scan_text = _pdf_scan_text(path, text)
     return identity, reason, bool(SUPPLEMENT.search(scan_text))
 
@@ -467,6 +622,21 @@ def _validate(path: Path, file_format: str, title: str | None, doi: str | None):
         return _validate_pdf(path, title, doi)
     if file_format in {"html", "xml"}:
         return _validate_text_article(path, file_format, title, doi)
-    _validate_spreadsheet(path, file_format)
+    if file_format in ("zip", "docx"):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                members = archive.namelist()
+                valid = bool(members) if file_format == "zip" else {
+                    "[Content_Types].xml", "word/document.xml",
+                }.issubset(members)
+        except (OSError, zipfile.BadZipFile):
+            valid = False
+        if not valid:
+            raise AcquisitionError("invalid_file", "archive_structure_cannot_be_validated")
+    elif file_format == "caj":
+        if path.stat().st_size < 128:
+            raise AcquisitionError("invalid_file", "invalid_caj_container")
+    else:
+        _validate_spreadsheet(path, file_format)
     identity, reason = _prove_identity(title, doi, "", set())
     return identity, reason, False

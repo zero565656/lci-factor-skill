@@ -5,18 +5,19 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 from literature_files import (
-    AcquisitionError, elsevier_url, fetch_file, register_file, safe_source_url,
+    AcquisitionError, elsevier_url, fetch_file, load_env_setting, register_file, safe_source_url,
 )
 from openalex import discover, normalize_doi
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RULE_VERSION = 'literature-1'
-MAIN_STATUSES = {'pdf': 'available_pdf', 'xml': 'xml_only', 'html': 'html_only'}
+MAIN_STATUSES = {'pdf': 'available_pdf', 'xml': 'xml_only', 'html': 'html_only', 'caj': 'available_caj'}
 
 
 def digest(value):
@@ -62,12 +63,16 @@ def collect_file(source, channel, doc, destination, relationship, *, expected=No
              'version': version, 'license': license_name}
     if channel == 'openalex_oa':
         trace['access_status'] = 'open_access_location'
+    elif channel in ('public_article', 'public_attachment'):
+        trace['access_status'] = 'public_web'
+    elif channel in ('institutional', 'institutional_caj'):
+        trace['access_status'] = 'institutional_session'
     elif channel == 'elsevier':
         trace['access_status'] = 'publisher_api'
     else:
         trace['access_status'] = 'user_supplied'
     identity = {}
-    if relationship == 'main' and channel != 'local_upload':
+    if relationship == 'main' and channel not in ('local_upload', 'direct_article', 'institutional_caj'):
         identity = {'title': doc.get('title'), 'doi': doc.get('doi')}
     try:
         if remote:
@@ -78,13 +83,16 @@ def collect_file(source, channel, doc, destination, relationship, *, expected=No
             result = register_file(Path(source), destination, expected_format=expected, **identity)
     except AcquisitionError as error:
         return None, dict(trace, status=error.status, reason=error.reason)
+    if relationship == 'main' and result['format'] not in MAIN_STATUSES:
+        Path(result['path']).unlink(missing_ok=True)
+        return None, dict(trace, status='invalid_file', reason='unsupported_main_file_format')
     registered = dict(trace, **result)
     if registered.get('final_url'):
         registered['final_url'] = safe_source_url(registered['final_url'])
     registered['path'] = Path(registered['path']).relative_to(destination.parents[1]).as_posix()
     registered.update(document_id=doc['document_id'], source_file_id=destination.name,
                       relationship=relationship, download_status='available',
-                      parse_status='unsupported' if registered['format'] in ('xml', 'html')
+                      parse_status='unsupported' if registered['format'] in ('xml', 'html', 'caj', 'zip', 'xls')
                       else 'not_started')
     return registered, dict(trace, status='available', format=registered['format'],
                             source_file_id=destination.name, reason=None)
@@ -165,9 +173,9 @@ def collect(args):
     if not (queries or dois or args.pdf):
         raise ValueError('请提供 --topic、--title、--query、--doi、--pdf 或 --main。')
     supplement_inputs = list(map(split_source, args.supplement))
-    openalex_key = os.environ.get('OPENALEX_API_KEY', '').strip() or None
-    elsevier_key = os.environ.get('ELSEVIER_API_KEY', '').strip() or None
-    elsevier_token = os.environ.get('ELSEVIER_INST_TOKEN', '').strip() or None
+    openalex_key = load_env_setting('OPENALEX_API_KEY')
+    elsevier_key = load_env_setting('ELSEVIER_API_KEY')
+    elsevier_token = load_env_setting('ELSEVIER_INST_TOKEN')
     documents, discovery = [], []
     if queries or dois:
         documents, discovery = discover(queries=queries, dois=dois, limit=args.limit,
@@ -219,7 +227,6 @@ def collect(args):
         )
         files.extend(si_files)
 
-        doc.pop('abstract', None)
         if 'open_pdf_locations' in doc:
             doc['open_pdf_locations'] = [dict(location, url=safe_source_url(location['url']))
                                          for location in doc['open_pdf_locations']
@@ -267,7 +274,11 @@ def collect(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='查找文献并登记正文及明确关联的补充材料。')
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ('search', 'screen', 'download'):
+        from literature_commands import main as commands_main
+        return commands_main(argv)
+    parser = argparse.ArgumentParser(description='独立入口：search / screen / download。下列选项沿用原文献采集接口。')
     parser.add_argument('--topic', action='append', default=[], help='研究主题，生成 LCI/LCA 检索词')
     parser.add_argument('--title', action='append', default=[], help='已知文献题名')
     parser.add_argument('--query', action='append', default=[], help='直接传给 OpenAlex 的检索词')

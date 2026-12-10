@@ -45,8 +45,8 @@ python -X utf8 .\lci-factor-skill\scripts\background.py --product '低压电力'
   - **恰好 65 分达到门槛**：最终最高分 `≥ 65` 时，`web_search.status = "not_needed"`（`should_prompt: false`），直接输出本地结果。
   - **待上游回溯**：直接匹配最高分 `< 65` 且尚未执行回退轮（或未标明无法回退）时，`web_search.status = "pending_upstream"`（`should_prompt: false`），**绝不提前问用户上网，默认先自动执行节点 05 上游替代料回溯**。
   - **触发询问**：回退轮结束（或确认无合理上游原料）后，最终前三项全部 `< 65` 分（含仅有一两项低分或零候选）时，`web_search.status = "prompt_user"`（`should_prompt: true`），向用户询问：
-    > “库里没找到合适的背景过程，要我去网上找找有没有可用的排放因子吗？”
-  - **用户同意后**：仅启动本次文献查询，复用 `scripts/literature.py` 与 [建模假设抽取提示词](modeling-assumption-prompts.md) 提取含影响类别、影响结果、功能单位与系统边界的七项字段。
+    > “本地库没找到合适的因子，要不要从文献查找可作替代参考的碳足迹结果？”
+  - **用户同意或已授权低分联网**：启动本次 [文献 GWP 流程](literature.md#回执与-gwp-交付)，从现有抽取结果交付论文报告的 GWP。
   - **用户跳过时**：保留本地结果与适用差异说明，不发起联网搜索。
 
 ## 四、因子口径与本地库构建

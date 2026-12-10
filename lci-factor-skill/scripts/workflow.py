@@ -15,6 +15,7 @@ from background_pipeline import _load_factors, _resolve_process_row
 from background_store import open_database
 from extraction_evidence import quantity
 from extraction_workbook import write_workbook
+from factor_literature import factor_route, gwp_results
 
 
 VERSION = 'workflow-1'
@@ -378,6 +379,7 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
     flow_records = []
     pending_upstream = []
     low_score_prompts = []
+    literature_requests = []
 
     with closing(open_database(database_path)) as connection:
         database = dict(connection.execute('SELECT key, value FROM metadata'))
@@ -443,10 +445,12 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
                 'web_search_notes': decision_notes,
             }
             flow_records.append(record)
-            if result['web_search']['status'] == 'pending_upstream':
+            route = factor_route(result, decision)
+            record['factor_route'] = route
+            if route == 'upstream':
                 pending_upstream.append({'flow_id': fid, 'flow_name': flow['flow_name'],
                                          'direct_best_score': result['direct_best_score']})
-            elif result['web_search']['should_prompt'] and decision is None:
+            elif route == 'ask':
                 low_score_prompts.append({
                     'flow_id': fid,
                     'flow_name': flow['flow_name'],
@@ -455,6 +459,8 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
                     'best_final_score': result['web_search']['best_final_score'],
                     'prompt': WEB_SEARCH_PROMPT,
                 })
+            elif route == 'literature':
+                literature_requests.append({'flow_id': fid, 'query': query})
 
     workbook_rows = _build_workbook_rows(flow_records)
     published_workbook = None
@@ -469,7 +475,7 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
         published_workbook = str(Path(workbook_path).resolve())
 
     status = 'complete'
-    if (export_data.get('status') == 'partial' or pending_upstream or low_score_prompts
+    if (export_data.get('status') == 'partial' or pending_upstream or low_score_prompts or literature_requests
             or any(not rec['result']['recommendations'] for rec in flow_records)):
         status = 'partial'
 
@@ -485,6 +491,7 @@ def recommend_export_flows(export_data: dict, *, database_path: Path, vector_pat
         'skipped_count': selection['skipped_count'],
         'pending_upstream_flows': pending_upstream,
         'low_score_flows': low_score_prompts,
+        'literature_requests': literature_requests,
         'workbook': published_workbook,
         'workbook_recommendation_rows': len(workbook_rows),
         'skipped_flows': selection['skipped'],
@@ -516,8 +523,34 @@ def main(argv=None):
     rec_cmd.add_argument('--workbook', type=Path)
     rec_cmd.add_argument('--output', type=Path)
 
+    route_cmd = commands.add_parser('factor-route', help='根据请求或本地推荐回执确定因子流程')
+    entry = route_cmd.add_mutually_exclusive_group(required=True)
+    entry.add_argument('--direct', action='store_true')
+    entry.add_argument('--local-result', type=Path)
+    route_cmd.add_argument('--decision', choices=('agreed', 'skipped'))
+
+    gwp_cmd = commands.add_parser('literature-gwp', help='从现有抽取结果交付论文报告的 GWP')
+    gwp_cmd.add_argument('--manifest', type=Path, required=True)
+    gwp_cmd.add_argument('--export', action='append', type=Path, default=[])
+    gwp_cmd.add_argument('--output', type=Path)
+
     args = parser.parse_args(argv)
     try:
+        if args.command == 'factor-route':
+            local = _read_json(args.local_result) if args.local_result else None
+            print(json.dumps({'route': factor_route(local, args.decision)}, ensure_ascii=False))
+            return 0
+        if args.command == 'literature-gwp':
+            from extraction import read_manifest
+            _, documents, files = read_manifest(args.manifest)
+            result = gwp_results(documents.values(), files, [load_export(path) for path in args.export])
+            if args.output:
+                _write_json(args.output, result)
+                print(json.dumps({'output': str(args.output.resolve()), 'count': result['count'],
+                                  'status': result['status']}, ensure_ascii=False))
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         export_data = load_export(args.export)
         if args.command == 'select-flows':
             result = select_flows(export_data, flow_ids=tuple(args.flow_id),
@@ -543,10 +576,11 @@ def main(argv=None):
                 'workbook': result.get('workbook'),
                 'low_score_flows': len(result.get('low_score_flows', [])),
                 'pending_upstream_flows': len(result.get('pending_upstream_flows', [])),
+                'literature_requests': len(result.get('literature_requests', [])),
             }, ensure_ascii=False))
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     return 0
 

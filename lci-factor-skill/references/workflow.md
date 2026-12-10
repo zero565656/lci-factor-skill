@@ -61,8 +61,8 @@ python -X utf8 .\lci-factor-skill\scripts\workflow.py recommend-flows `
 
 - 对每条清单流，先完成直接匹配；最高分低于 65 或无候选时，**默认先尝试一次直接上游原料回溯**（或填 `upstream_reason` 标记无法确定上游原料），回溯完成前不询问用户上网。
 - **回溯结束后，最终前三项都低于 65 分**（包括仅有一两项低于 65 或零候选；**恰好 65 分视为达到门槛**），结果在 `low_score_flows` 列出待确认项，由智能体向用户询问：
-  > “库里没找到合适的背景过程，要我去网上找找有没有可用的排放因子吗？”
-- **用户同意**：仅针对本次查询启动第一步 `literature.py` 搜集文献，并直接复用 [建模假设抽取提示词](modeling-assumption-prompts.md) 从文献抽取含影响类别、影响结果、功能单位与系统边界的七项字段；在 `plan.json` 中记录 `web_search_decision: "agreed"`。
+  > “本地库没找到合适的因子，要不要从文献查找可作替代参考的碳足迹结果？”
+- **用户同意或已授权低分联网**：通过计划的 `web_search_decision: "agreed"` 记录授权。回执的 `literature_requests` 按流列出需要运行的 [文献 GWP 流程](literature.md#回执与-gwp-交付)，继续到论文 LCIA GWP 交付。
 - **用户跳过**：保留本地推荐结果及适用差异说明，在 `plan.json` 中记录 `web_search_decision: "skipped"`。
 
 ## 三工作表交付与部分失败处理
